@@ -1,0 +1,247 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'he0bustamante@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAllowedHttpUrl(url) {
+      return url is string
+        && url.size() >= 8
+        && url.size() <= 1000
+        && url.matches('^https?://.+$')
+        && !url.matches('^https?://([^/]+\\.)?(youtube\\.com|youtu\\.be|facebook\\.com|fb\\.watch)(/.*)?$');
+    }
+
+    function isOptionalHttpUrl(url) {
+      return url is string && (url.size() == 0 || isAllowedHttpUrl(url));
+    }
+
+    function isValidDateYMD(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isValidTimeHHMM(val) {
+      return val is string && val.size() == 5 && val.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidChannelBackup(data, channelId) {
+      return channelId == 'primary'
+        && data.keys().hasAll([
+          'id', 'ownerUid', 'name', 'description', 'timezone', 'logoUrl',
+          'tvgId', 'groupTitle', 'fallbackMediaId', 'autoResumeOnBoot',
+          'returnToAutoAfterLive', 'overlayEnabled', 'overlayShowLogo',
+          'overlayLogoPosition', 'overlayShowLiveBadge', 'overlayTickerEnabled',
+          'overlayTickerText', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'description', 'timezone', 'logoUrl',
+          'tvgId', 'groupTitle', 'fallbackMediaId', 'autoResumeOnBoot',
+          'returnToAutoAfterLive', 'audioNormalization', 'commercialEveryN',
+          'overlayEnabled', 'overlayShowLogo',
+          'overlayLogoPosition', 'overlayShowLiveBadge', 'overlayTickerEnabled',
+          'overlayTickerText', 'createdAt', 'updatedAt'
+        ])
+        && data.id == channelId
+        && isValidId(data.ownerUid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.description is string && data.description.size() <= 300
+        && data.timezone is string && data.timezone.size() >= 2 && data.timezone.size() <= 64
+        && isOptionalHttpUrl(data.logoUrl)
+        && data.tvgId is string && data.tvgId.size() <= 64
+        && data.groupTitle is string && data.groupTitle.size() <= 80
+        && (data.fallbackMediaId == null || (data.fallbackMediaId is string && data.fallbackMediaId.size() <= 64))
+        && data.autoResumeOnBoot is bool
+        && data.returnToAutoAfterLive is bool
+        && (!('audioNormalization' in data) || data.audioNormalization is bool)
+        && (!('commercialEveryN' in data) || (data.commercialEveryN is number && data.commercialEveryN >= 0 && data.commercialEveryN <= 20))
+        && data.overlayEnabled is bool
+        && data.overlayShowLogo is bool
+        && data.overlayLogoPosition in ['top-left', 'top-right', 'bottom-left', 'bottom-right']
+        && data.overlayShowLiveBadge is bool
+        && data.overlayTickerEnabled is bool
+        && data.overlayTickerText is string && data.overlayTickerText.size() <= 140
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaBackup(data, mediaId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'title', 'sourceType', 'url', 'coverUrl', 'enabled',
+          'order', 'durationSec', 'videoCodec', 'audioCodec', 'width', 'height',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'title', 'sourceType', 'url', 'coverUrl', 'enabled',
+          'order', 'durationSec', 'videoCodec', 'audioCodec', 'width', 'height',
+          'isCommercial', 'createdAt', 'updatedAt'
+        ])
+        && data.id == mediaId
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.sourceType in ['url', 'upload', 'youtube']
+        && (
+          (data.sourceType == 'url' && isAllowedHttpUrl(data.url))
+          || (data.sourceType == 'upload' && data.url is string && data.url.size() <= 1000)
+          || (data.sourceType == 'youtube' && data.url is string && data.url.matches('^https://www\\.youtube\\.com/watch\\?v=[a-zA-Z0-9_\\-]{11}$'))
+        )
+        && isOptionalHttpUrl(data.coverUrl)
+        && data.enabled is bool
+        && data.order is number && data.order >= 0 && data.order <= 10000
+        && data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 864000
+        && data.videoCodec is string && data.videoCodec.size() <= 40
+        && data.audioCodec is string && data.audioCodec.size() <= 40
+        && data.width is number && data.width >= 0 && data.width <= 16384
+        && data.height is number && data.height >= 0 && data.height <= 16384
+        && (!('isCommercial' in data) || data.isCommercial is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleBackup(data, blockId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'title', 'date', 'startTime', 'targetType',
+          'mediaId', 'durationMin', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'title', 'date', 'startTime', 'targetType',
+          'mediaId', 'durationMin', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.id == blockId
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && isValidDateYMD(data.date)
+        && isValidTimeHHMM(data.startTime)
+        && data.targetType in ['item', 'playlist']
+        && (data.mediaId == null || (data.mediaId is string && data.mediaId.size() <= 64))
+        && (data.durationMin == null || (data.durationMin is number && data.durationMin >= 1 && data.durationMin <= 1440))
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function ownsChannel(channelId) {
+      return channelId == 'primary'
+        && exists(/databases/$(database)/documents/channel/$(channelId))
+        && (
+          get(/databases/$(database)/documents/channel/$(channelId)).data.ownerUid == request.auth.uid
+          || isBootstrappedAdmin()
+        );
+    }
+
+    // --- Single Private Channel Collection ---
+    match /channel/{channelId} {
+      allow get: if isVerifiedUser()
+        && channelId == 'primary'
+        && (existing().ownerUid == request.auth.uid || isBootstrappedAdmin());
+      allow list: if isVerifiedUser()
+        && (resource.data.ownerUid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isVerifiedUser()
+        && isValidChannelBackup(incoming(), channelId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidChannelBackup(incoming(), channelId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().ownerUid == request.auth.uid || isBootstrappedAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'timezone', 'logoUrl', 'tvgId', 'groupTitle',
+          'fallbackMediaId', 'autoResumeOnBoot', 'returnToAutoAfterLive',
+          'audioNormalization', 'commercialEveryN',
+          'overlayEnabled', 'overlayShowLogo', 'overlayLogoPosition',
+          'overlayShowLiveBadge', 'overlayTickerEnabled', 'overlayTickerText',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /contents/{mediaId} {
+        allow get: if isVerifiedUser()
+          && isValidId(mediaId)
+          && (existing().ownerUid == request.auth.uid || ownsChannel(channelId));
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || isBootstrappedAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(mediaId)
+          && isValidMediaBackup(incoming(), mediaId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsChannel(channelId);
+        allow update: if isVerifiedUser()
+          && isValidId(mediaId)
+          && isValidMediaBackup(incoming(), mediaId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && ownsChannel(channelId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'coverUrl', 'enabled', 'order', 'durationSec', 'isCommercial', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser()
+          && isValidId(mediaId)
+          && ownsChannel(channelId);
+      }
+
+      match /schedule/{blockId} {
+        allow get: if isVerifiedUser()
+          && isValidId(blockId)
+          && (existing().ownerUid == request.auth.uid || ownsChannel(channelId));
+        allow list: if isVerifiedUser()
+          && (resource.data.ownerUid == request.auth.uid || isBootstrappedAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(blockId)
+          && isValidScheduleBackup(incoming(), blockId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && ownsChannel(channelId);
+        allow update: if isVerifiedUser()
+          && isValidId(blockId)
+          && isValidScheduleBackup(incoming(), blockId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && ownsChannel(channelId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'date', 'startTime', 'targetType', 'mediaId',
+            'durationMin', 'enabled', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser()
+          && isValidId(blockId)
+          && ownsChannel(channelId);
+      }
+    }
+  }
+}

@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "ChannelBackup": {
+      "title": "ChannelBackup",
+      "description": "Respaldo en Cloud Firestore (plan Spark) de la configuración, lista de contenidos y programación del canal privado único.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+          "maxLength": 64
+        },
+        "ownerUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "tvgId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "groupTitle": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "fallbackMediaId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "autoResumeOnBoot": {
+          "type": "boolean"
+        },
+        "returnToAutoAfterLive": {
+          "type": "boolean"
+        },
+        "audioNormalization": {
+          "type": "boolean"
+        },
+        "commercialEveryN": {
+          "type": "number"
+        },
+        "overlayEnabled": {
+          "type": "boolean"
+        },
+        "overlayShowLogo": {
+          "type": "boolean"
+        },
+        "overlayLogoPosition": {
+          "type": "string",
+          "enum": ["top-left", "top-right", "bottom-left", "bottom-right"]
+        },
+        "overlayShowLiveBadge": {
+          "type": "boolean"
+        },
+        "overlayTickerEnabled": {
+          "type": "boolean"
+        },
+        "overlayTickerText": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "name",
+        "description",
+        "timezone",
+        "logoUrl",
+        "tvgId",
+        "groupTitle",
+        "autoResumeOnBoot",
+        "returnToAutoAfterLive",
+        "overlayEnabled",
+        "overlayShowLogo",
+        "overlayLogoPosition",
+        "overlayShowLiveBadge",
+        "overlayTickerEnabled",
+        "overlayTickerText",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaBackup": {
+      "title": "MediaBackup",
+      "description": "Metadatos de un contenido directo MP4/M3U8 o archivo local respaldado en Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+          "maxLength": 64
+        },
+        "ownerUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["url", "upload", "youtube"]
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "order": {
+          "type": "number"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "videoCodec": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "audioCodec": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "width": {
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "isCommercial": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "title",
+        "sourceType",
+        "url",
+        "coverUrl",
+        "enabled",
+        "order",
+        "durationSec",
+        "videoCodec",
+        "audioCodec",
+        "width",
+        "height",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduleBackup": {
+      "title": "ScheduleBackup",
+      "description": "Bloque de programación automática respaldado en Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+          "maxLength": 64
+        },
+        "ownerUid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "maxLength": 10
+        },
+        "startTime": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+          "maxLength": 5
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["item", "playlist"]
+        },
+        "mediaId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "durationMin": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "title",
+        "date",
+        "startTime",
+        "targetType",
+        "enabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/channel/{channelId}": {
+      "schema": { "$ref": "#/entities/ChannelBackup" },
+      "description": "Documento del canal único privado (id = primary) respaldado en plan Spark."
+    },
+    "/channel/{channelId}/contents/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaBackup" },
+      "description": "Lista de contenidos validados del canal privado."
+    },
+    "/channel/{channelId}/schedule/{blockId}": {
+      "schema": { "$ref": "#/entities/ScheduleBackup" },
+      "description": "Parrilla de programación automática del canal privado."
+    }
+  }
+}

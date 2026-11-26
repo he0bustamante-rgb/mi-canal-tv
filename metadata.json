@@ -1,0 +1,6 @@
+{
+  "name": "MI CANAL TV",
+  "description": "Administrador de canal de televisión online con biblioteca por enlaces, programación automática, control en vivo y generador de listas IPTV M3U.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,29 @@
+services:
+  mi-canal-tv-engine:
+    build:
+      context: ..
+      dockerfile: engine/Dockerfile
+    container_name: mi-canal-tv-engine
+    restart: unless-stopped
+    ports:
+      - "${ENGINE_PORT:-8080}:8080"
+      - "${RTMP_PORT:-1935}:1935"
+    environment:
+      - ENGINE_PORT=8080
+      - RTMP_PORT=1935
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:8080}
+      - RTMP_HOST=${RTMP_HOST:-127.0.0.1}
+      - PANEL_ORIGIN=${PANEL_ORIGIN:-}
+      - ALLOW_FILE_UPLOADS=${ALLOW_FILE_UPLOADS:-true}
+      - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-500}
+      - ENGINE_DATA_DIR=/app/data/engine
+      - HLS_OUTPUT_DIR=/app/data/hls
+    volumes:
+      - engine_data:/app/data/engine
+      - hls_live:/app/data/hls
+
+volumes:
+  engine_data:
+  hls_live:

@@ -5,7 +5,7 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { createEngineApp } from './engine/src/app.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 async function startServer() {
@@ -17,12 +17,17 @@ async function startServer() {
       (!IS_PROD && !process.env.PUBLIC_BASE_URL));
 
   const { app, engine, publicTunnel } = createEngineApp({
+    httpPort: PORT,
     enablePublicTunnel,
   });
 
   if (IS_PROD) {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    if (fs.existsSync(distDir)) {
+    const candidateDists = [
+      path.resolve(process.cwd(), 'panel', 'dist'),
+      path.resolve(process.cwd(), 'dist'),
+    ];
+    const distDir = candidateDists.find((d) => fs.existsSync(path.join(d, 'index.html')));
+    if (distDir) {
       app.use(express.static(distDir, { index: false }));
       app.get('*', (req, res, next) => {
         if (

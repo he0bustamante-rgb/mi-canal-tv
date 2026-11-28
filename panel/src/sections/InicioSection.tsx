@@ -11,7 +11,7 @@ import {
   Tv,
   AlertCircle,
 } from 'lucide-react';
-import type { ChannelProfile, EngineStatusResponse } from '../../../shared/types.ts';
+import type { EngineStatusResponse } from '../../../shared/types.ts';
 import { HlsPreviewPlayer } from '../components/HlsPreviewPlayer.tsx';
 import { copyToClipboard } from '../lib/clipboard.ts';
 
@@ -22,7 +22,7 @@ interface InicioSectionProps {
   onStartLive: () => Promise<void>;
   onStop: () => Promise<void>;
   onNext: () => Promise<void>;
-  onSaveChannel: (patch: Partial<ChannelProfile>) => Promise<void>;
+  onUpdateTicker: (input: { tickerEnabled?: boolean; tickerText?: string }) => Promise<void>;
   onYouTubeEnded: (mediaId: string) => void;
   onYouTubeDuration: (mediaId: string, durationSec: number) => void;
   onGoToSection: (section: 'contenidos' | 'en-vivo' | 'transmision') => void;
@@ -52,7 +52,7 @@ export function InicioSection({
   onStartLive,
   onStop,
   onNext,
-  onSaveChannel,
+  onUpdateTicker,
   onYouTubeEnded,
   onYouTubeDuration,
   onGoToSection,
@@ -79,12 +79,9 @@ export function InicioSection({
     setTickerNotice(null);
     setTickerError(null);
     try {
-      await onSaveChannel({
-        overlay: {
-          ...status.channel.overlay,
-          tickerEnabled: nextEnabled,
-          tickerText: textToUse,
-        },
+      await onUpdateTicker({
+        tickerEnabled: nextEnabled,
+        tickerText: textToUse,
       });
       setTickerNotice(
         nextEnabled
@@ -106,13 +103,10 @@ export function InicioSection({
     setTickerNotice(null);
     setTickerError(null);
     try {
-      await onSaveChannel({
-        overlay: {
-          ...status.channel.overlay,
-          tickerText: tickerDraft.trim(),
-        },
+      await onUpdateTicker({
+        tickerText: tickerDraft.trim(),
       });
-      setTickerNotice('Texto del cintillo actualizado y aplicado en vivo.');
+      setTickerNotice('Texto del cintillo actualizado en vivo sin cortar la transmisión.');
       window.setTimeout(() => setTickerNotice(null), 3500);
     } catch (err) {
       setTickerError(

@@ -25,6 +25,7 @@ export interface FfmpegEngineOptions {
   store: EngineStateStore;
   hlsDir: string;
   rtmpPort?: number;
+  rtmpApp?: string;
   hlsTimeSec?: number;
   hlsListSize?: number;
   watchdogIntervalMs?: number;
@@ -111,6 +112,7 @@ export class FfmpegBroadcastEngine {
   private readonly store: EngineStateStore;
   public readonly hlsDir: string;
   public readonly rtmpPort: number;
+  public readonly rtmpApp: string;
   private readonly hlsTimeSec: number;
   private readonly hlsListSize: number;
   private readonly watchdogIntervalMs: number;
@@ -119,6 +121,7 @@ export class FfmpegBroadcastEngine {
   private readonly videoWidth: number;
   private readonly videoHeight: number;
   private readonly fontPath: string | null;
+  private readonly tickerFilePath: string;
 
   private proc: ChildProcess | null = null;
   private processGeneration = 0;
@@ -177,7 +180,13 @@ export class FfmpegBroadcastEngine {
   constructor(options: FfmpegEngineOptions) {
     this.store = options.store;
     this.hlsDir = path.resolve(options.hlsDir);
-    this.rtmpPort = options.rtmpPort ?? Number(process.env.RTMP_PORT || 1935);
+    const parsedRtmpPort = Number(options.rtmpPort ?? process.env.RTMP_PORT ?? 1935);
+    this.rtmpPort = Number.isFinite(parsedRtmpPort) && parsedRtmpPort > 0 ? parsedRtmpPort : 1935;
+    const rawRtmpApp = (options.rtmpApp ?? process.env.RTMP_APP ?? 'live')
+      .trim()
+      .replace(/^\/+|\/+$/g, '')
+      .replace(/[^a-zA-Z0-9_-]/g, '');
+    this.rtmpApp = rawRtmpApp || 'live';
     this.hlsTimeSec = options.hlsTimeSec ?? 2;
     this.hlsListSize = options.hlsListSize ?? 6;
     this.watchdogIntervalMs = options.watchdogIntervalMs ?? 5000;
@@ -186,10 +195,33 @@ export class FfmpegBroadcastEngine {
     this.videoWidth = options.videoWidth ?? 1280;
     this.videoHeight = options.videoHeight ?? 720;
     this.fontPath = findSystemFont();
+    this.tickerFilePath = path.join(this.store.dataDir, 'ticker.txt');
 
     fs.mkdirSync(this.hlsDir, { recursive: true });
+    this.writeTickerTextFileAtomic(this.store.getState().channel.overlay.tickerText || '');
     this.clearHlsDirectory();
     this.startBackgroundLoops();
+  }
+
+  public writeTickerTextFileAtomic(rawText: string): string {
+    const clean = String(rawText || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    try {
+      fs.mkdirSync(this.store.dataDir, { recursive: true });
+      const tmpPath = `${this.tickerFilePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, clean, 'utf-8');
+      fs.renameSync(tmpPath, this.tickerFilePath);
+    } catch {
+      // ignore transient write errors
+    }
+    return this.tickerFilePath;
+  }
+
+  public updateLiveTickerText(rawText: string): void {
+    this.writeTickerTextFileAtomic(rawText);
   }
 
   private startBackgroundLoops(): void {
@@ -900,6 +932,11 @@ export class FfmpegBroadcastEngine {
     if (overlay.tickerEnabled && overlay.tickerText.trim() && this.fontPath) {
       const safeText = sanitizeFfmpegDrawtext(overlay.tickerText);
       if (safeText) {
+        const tickerPath = this.writeTickerTextFileAtomic(overlay.tickerText);
+        const escapedTickerPath = tickerPath
+          .replace(/\\/g, '/')
+          .replace(/:/g, '\\:')
+          .replace(/'/g, "\\'");
         const barH = Math.max(38, Math.round(h * 0.075));
         const fontSize = Math.max(16, Math.round(h * 0.032));
         const barY = Math.max(0, h - barH);
@@ -907,7 +944,7 @@ export class FfmpegBroadcastEngine {
         drawFilters.push(`drawbox=x=0:y=${barY}:w=${w}:h=2:color=0xE11D48@0.95:t=fill`);
         drawFilters.push(`drawbox=x=0:y=${barY + 2}:w=${w}:h=${Math.max(1, barH - 2)}:color=black@0.78:t=fill`);
         drawFilters.push(
-          `drawtext=fontfile=${this.fontPath}:text='${safeText}':fontcolor=white:fontsize=${fontSize}:x=w-mod(t*95\\,w+tw):y=${textY}`
+          `drawtext=fontfile=${this.fontPath}:textfile=${escapedTickerPath}:reload=1:fontcolor=white:fontsize=${fontSize}:x=w-mod(t*95\\,w+tw):y=${textY}`
         );
       }
     }
@@ -960,8 +997,9 @@ export class FfmpegBroadcastEngine {
     );
 
     // Real-time low-CPU dynamic audio volume normalization across all videos/streams
-    if (channel.audioNormalization && silentAudioIdx === null && !options.isYoutubeStandby) {
-      args.push('-af', 'dynaudnorm=f=150:g=15:p=0.90:m=10');
+    const normEnabled = channel.audioNormalizationEnabled ?? channel.audioNormalization;
+    if (normEnabled && silentAudioIdx === null && !options.isYoutubeStandby) {
+      args.push('-af', 'dynaudnorm=f=150:g=15:p=0.90:m=10.0');
     }
 
     args.push(
@@ -1414,7 +1452,7 @@ export class FfmpegBroadcastEngine {
 
     const { startNumber, runManifestPath } = this.prepareNextRun();
     const streamKey = this.store.getState().rtmpStreamKey;
-    const rtmpListenUrl = `rtmp://0.0.0.0:${this.rtmpPort}/live/${streamKey}`;
+    const rtmpListenUrl = `rtmp://0.0.0.0:${this.rtmpPort}/${this.rtmpApp}/${streamKey}`;
     const logoFilePath = await this.resolveLogoCachePath();
 
     if (gen !== this.processGeneration || !this.engineRunning) return;
@@ -1422,7 +1460,7 @@ export class FfmpegBroadcastEngine {
     this.store.addEvent(
       'info',
       'rtmp',
-      `Receptor RTMP armado en puerto ${this.rtmpPort}. Esperando señal en vivo (OBS Studio).`
+      `Receptor RTMP armado en puerto ${this.rtmpPort}/${this.rtmpApp}. Esperando señal en vivo (OBS Studio).`
     );
 
     const args = this.buildFfmpegArgs({
@@ -1553,6 +1591,10 @@ export class FfmpegBroadcastEngine {
     this.clearHlsDirectory();
     this.store.setDesiredState({ running: false, currentMediaId: null });
     this.store.addEvent('info', 'engine', 'Transmisión detenida y señal HLS retirada del disco.');
+  }
+
+  public async stopAll(): Promise<void> {
+    await this.stop();
   }
 
   private async tickScheduler(): Promise<void> {

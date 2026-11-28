@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   BroadcastModality,
   ChannelProfile,
+  ClientAccessPublic,
   EngineEvent,
   EngineEventCategory,
   EngineEventLevel,
@@ -18,6 +19,16 @@ export interface PersistedDesiredState {
   currentMediaId: string | null;
 }
 
+export interface PersistedClientAccess {
+  username: string;
+  passwordHash: string;
+  passwordSalt: string;
+  enabled: boolean;
+  expiresAt: string | null;
+  purgeOnExpire: boolean;
+  updatedAt: string;
+}
+
 export interface PersistedEngineState {
   channel: ChannelProfile;
   contents: MediaItem[];
@@ -28,6 +39,10 @@ export interface PersistedEngineState {
   desiredState: PersistedDesiredState;
   claimedAdminHash: string | null;
   runtimeGeminiKey: string | null;
+  clientAccess: PersistedClientAccess | null;
+  ownerSessionVersion: number;
+  clientSessionVersion: number;
+  sessionSigningKey: string;
 }
 
 export function generateStreamKey(): string {
@@ -36,6 +51,46 @@ export function generateStreamKey(): string {
 
 export function generateRecordId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+export function generateSessionSigningKey(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function normalizeChannelFields(raw: Partial<ChannelProfile> | undefined, defaults: ChannelProfile): ChannelProfile {
+  const audioNorm =
+    typeof raw?.audioNormalizationEnabled === 'boolean'
+      ? raw.audioNormalizationEnabled
+      : typeof raw?.audioNormalization === 'boolean'
+        ? raw.audioNormalization
+        : defaults.audioNormalization;
+
+  const rawEveryN =
+    typeof raw?.bumperEveryN === 'number' && Number.isFinite(raw.bumperEveryN)
+      ? raw.bumperEveryN
+      : typeof raw?.commercialEveryN === 'number' && Number.isFinite(raw.commercialEveryN)
+        ? raw.commercialEveryN
+        : defaults.commercialEveryN;
+
+  const clampedEveryN = Math.max(0, Math.min(20, Math.floor(rawEveryN)));
+  const bumperEnabled =
+    typeof raw?.bumperEnabled === 'boolean' ? raw.bumperEnabled : clampedEveryN > 0;
+  const effectiveEveryN = bumperEnabled ? (clampedEveryN > 0 ? clampedEveryN : 2) : 0;
+
+  return {
+    ...defaults,
+    ...(raw || {}),
+    timezone: normalizeTimeZone(raw?.timezone ?? defaults.timezone),
+    audioNormalization: audioNorm,
+    audioNormalizationEnabled: audioNorm,
+    commercialEveryN: effectiveEveryN,
+    bumperEnabled: effectiveEveryN > 0,
+    bumperEveryN: effectiveEveryN,
+    overlay: {
+      ...defaults.overlay,
+      ...(raw?.overlay || {}),
+    },
+  };
 }
 
 function createDefaultState(): PersistedEngineState {
@@ -51,7 +106,10 @@ function createDefaultState(): PersistedEngineState {
       autoResumeOnBoot: true,
       returnToAutoAfterLive: true,
       audioNormalization: true,
+      audioNormalizationEnabled: true,
       commercialEveryN: 0,
+      bumperEnabled: false,
+      bumperEveryN: 0,
       overlay: {
         enabled: true,
         showLogo: true,
@@ -73,6 +131,10 @@ function createDefaultState(): PersistedEngineState {
     },
     claimedAdminHash: null,
     runtimeGeminiKey: null,
+    clientAccess: null,
+    ownerSessionVersion: 1,
+    clientSessionVersion: 1,
+    sessionSigningKey: generateSessionSigningKey(),
   };
 }
 
@@ -83,9 +145,9 @@ export class EngineStateStore {
   public readonly stateFile: string;
   private state: PersistedEngineState;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, options: { uploadsDir?: string } = {}) {
     this.dataDir = path.resolve(dataDir);
-    this.uploadsDir = path.join(this.dataDir, 'uploads');
+    this.uploadsDir = path.resolve(options.uploadsDir || path.join(this.dataDir, 'uploads'));
     this.cacheDir = path.join(this.dataDir, 'cache');
     this.stateFile = path.join(this.dataDir, 'engine-state.json');
 
@@ -106,30 +168,49 @@ export class EngineStateStore {
         const raw = fs.readFileSync(this.stateFile, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<PersistedEngineState>;
         if (parsed && typeof parsed === 'object') {
+          const parsedClient = parsed.clientAccess;
+          const validClient: PersistedClientAccess | null =
+            parsedClient &&
+            typeof parsedClient === 'object' &&
+            typeof parsedClient.username === 'string' &&
+            parsedClient.username.trim().length > 0 &&
+            typeof parsedClient.passwordHash === 'string' &&
+            parsedClient.passwordHash.length > 0 &&
+            typeof parsedClient.passwordSalt === 'string' &&
+            parsedClient.passwordSalt.length > 0
+              ? {
+                  username: parsedClient.username.trim(),
+                  passwordHash: parsedClient.passwordHash,
+                  passwordSalt: parsedClient.passwordSalt,
+                  enabled: Boolean(parsedClient.enabled),
+                  expiresAt:
+                    typeof parsedClient.expiresAt === 'string' && parsedClient.expiresAt.trim()
+                      ? parsedClient.expiresAt.trim()
+                      : null,
+                  purgeOnExpire: Boolean(parsedClient.purgeOnExpire),
+                  updatedAt:
+                    typeof parsedClient.updatedAt === 'string'
+                      ? parsedClient.updatedAt
+                      : new Date().toISOString(),
+                }
+              : null;
+
+          const signingKey =
+            typeof parsed.sessionSigningKey === 'string' && parsed.sessionSigningKey.length >= 32
+              ? parsed.sessionSigningKey
+              : defaults.sessionSigningKey;
+
           return {
-            channel: {
-              ...defaults.channel,
-              ...(parsed.channel || {}),
-              timezone: normalizeTimeZone(parsed.channel?.timezone),
-              audioNormalization:
-                typeof parsed.channel?.audioNormalization === 'boolean'
-                  ? parsed.channel.audioNormalization
-                  : true,
-              commercialEveryN:
-                typeof parsed.channel?.commercialEveryN === 'number' &&
-                Number.isFinite(parsed.channel.commercialEveryN)
-                  ? Math.max(0, Math.min(20, Math.floor(parsed.channel.commercialEveryN)))
-                  : 0,
-              overlay: {
-                ...defaults.channel.overlay,
-                ...(parsed.channel?.overlay || {}),
-              },
-            },
+            channel: normalizeChannelFields(parsed.channel, defaults.channel),
             contents: Array.isArray(parsed.contents)
-              ? parsed.contents.map((item) => ({
-                  ...item,
-                  isCommercial: Boolean(item.isCommercial),
-                }))
+              ? parsed.contents.map((item) => {
+                  const isBumper = Boolean(item.isBumper ?? item.isCommercial);
+                  return {
+                    ...item,
+                    isCommercial: isBumper,
+                    isBumper,
+                  };
+                })
               : [],
             schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [],
             events: Array.isArray(parsed.events) ? parsed.events.slice(0, 200) : [],
@@ -150,6 +231,16 @@ export class EngineStateStore {
               typeof parsed.claimedAdminHash === 'string' ? parsed.claimedAdminHash : null,
             runtimeGeminiKey:
               typeof parsed.runtimeGeminiKey === 'string' ? parsed.runtimeGeminiKey : null,
+            clientAccess: validClient,
+            ownerSessionVersion:
+              typeof parsed.ownerSessionVersion === 'number' && parsed.ownerSessionVersion >= 1
+                ? Math.floor(parsed.ownerSessionVersion)
+                : 1,
+            clientSessionVersion:
+              typeof parsed.clientSessionVersion === 'number' && parsed.clientSessionVersion >= 1
+                ? Math.floor(parsed.clientSessionVersion)
+                : 1,
+            sessionSigningKey: signingKey,
           };
         }
       }
@@ -170,33 +261,124 @@ export class EngineStateStore {
     return this.state;
   }
 
-  public updateChannel(partial: Partial<ChannelProfile>): ChannelProfile {
-    const nextEveryN =
-      typeof partial.commercialEveryN === 'number' && Number.isFinite(partial.commercialEveryN)
-        ? Math.max(0, Math.min(20, Math.floor(partial.commercialEveryN)))
-        : this.state.channel.commercialEveryN;
+  public getClientAccessPublic(): ClientAccessPublic {
+    const ca = this.state.clientAccess;
+    if (!ca) {
+      return {
+        configured: false,
+        username: '',
+        enabled: false,
+        expiresAt: null,
+        purgeOnExpire: false,
+        expired: false,
+        updatedAt: null,
+      };
+    }
+    const expMs = ca.expiresAt ? Date.parse(ca.expiresAt) : NaN;
+    const expired = Number.isFinite(expMs) && Date.now() >= expMs;
+    return {
+      configured: true,
+      username: ca.username,
+      enabled: ca.enabled && !expired,
+      expiresAt: ca.expiresAt,
+      purgeOnExpire: ca.purgeOnExpire,
+      expired,
+      updatedAt: ca.updatedAt,
+    };
+  }
 
+  public setClientAccess(next: PersistedClientAccess | null): void {
+    this.state.clientAccess = next;
+    this.persistAtomic();
+  }
+
+  public bumpOwnerSessionVersion(): number {
+    this.state.ownerSessionVersion = Math.max(1, Math.floor(this.state.ownerSessionVersion || 1)) + 1;
+    this.persistAtomic();
+    return this.state.ownerSessionVersion;
+  }
+
+  public bumpClientSessionVersion(): number {
+    this.state.clientSessionVersion = Math.max(1, Math.floor(this.state.clientSessionVersion || 1)) + 1;
+    this.persistAtomic();
+    return this.state.clientSessionVersion;
+  }
+
+  public resetChannelForClientPurge(): { newStreamKey: string } {
+    const newStreamKey = generateStreamKey();
+    this.state.contents = [];
+    this.state.schedule = [];
     this.state.channel = {
       ...this.state.channel,
-      ...partial,
-      timezone: normalizeTimeZone(partial.timezone ?? this.state.channel.timezone),
-      audioNormalization:
-        typeof partial.audioNormalization === 'boolean'
-          ? partial.audioNormalization
-          : this.state.channel.audioNormalization,
-      commercialEveryN: nextEveryN,
+      fallbackMediaId: null,
       overlay: {
         ...this.state.channel.overlay,
-        ...(partial.overlay || {}),
+        tickerEnabled: false,
+        tickerText: '',
       },
     };
+    this.state.rtmpStreamKey = newStreamKey;
+    this.state.clientAccess = null;
+    this.state.clientSessionVersion = Math.max(1, Math.floor(this.state.clientSessionVersion || 1)) + 1;
+    this.state.desiredState = {
+      running: false,
+      modality: 'auto',
+      currentMediaId: null,
+    };
+    this.persistAtomic();
+    return { newStreamKey };
+  }
+
+  public updateChannel(partial: Partial<ChannelProfile>): ChannelProfile {
+    const mergedPartial: Partial<ChannelProfile> = { ...partial };
+
+    // Keep audioNormalization <-> audioNormalizationEnabled in sync
+    if (typeof partial.audioNormalizationEnabled === 'boolean') {
+      mergedPartial.audioNormalization = partial.audioNormalizationEnabled;
+    } else if (typeof partial.audioNormalization === 'boolean') {
+      mergedPartial.audioNormalizationEnabled = partial.audioNormalization;
+    }
+
+    // Keep bumperEnabled/bumperEveryN <-> commercialEveryN in sync
+    if (typeof partial.bumperEnabled === 'boolean' && !partial.bumperEnabled) {
+      mergedPartial.commercialEveryN = 0;
+      mergedPartial.bumperEveryN = 0;
+    } else if (typeof partial.bumperEveryN === 'number' && Number.isFinite(partial.bumperEveryN)) {
+      const clamped = Math.max(0, Math.min(20, Math.floor(partial.bumperEveryN)));
+      mergedPartial.commercialEveryN = clamped;
+      mergedPartial.bumperEveryN = clamped;
+      mergedPartial.bumperEnabled = clamped > 0;
+    } else if (
+      typeof partial.commercialEveryN === 'number' &&
+      Number.isFinite(partial.commercialEveryN)
+    ) {
+      const clamped = Math.max(0, Math.min(20, Math.floor(partial.commercialEveryN)));
+      mergedPartial.commercialEveryN = clamped;
+      mergedPartial.bumperEveryN = clamped;
+      mergedPartial.bumperEnabled = clamped > 0;
+    }
+
+    this.state.channel = normalizeChannelFields(
+      {
+        ...this.state.channel,
+        ...mergedPartial,
+        overlay: {
+          ...this.state.channel.overlay,
+          ...(partial.overlay || {}),
+        },
+      },
+      this.state.channel
+    );
     this.persistAtomic();
     return this.state.channel;
   }
 
   public setContents(items: MediaItem[]): MediaItem[] {
     this.state.contents = items
-      .map((item, idx) => ({ ...item, order: idx, isCommercial: Boolean(item.isCommercial) }))
+      .map((item, idx) => {
+        const isBumper = Boolean(item.isBumper ?? item.isCommercial);
+        return { ...item, order: idx, isCommercial: isBumper, isBumper };
+      })
       .sort((a, b) => a.order - b.order);
     this.persistAtomic();
     return this.state.contents;
@@ -226,8 +408,8 @@ export class EngineStateStore {
       return enabled;
     }
 
-    const regular = enabled.filter((c) => !c.isCommercial);
-    const commercials = enabled.filter((c) => Boolean(c.isCommercial));
+    const regular = enabled.filter((c) => !(c.isBumper ?? c.isCommercial));
+    const commercials = enabled.filter((c) => Boolean(c.isBumper ?? c.isCommercial));
     if (regular.length === 0 || commercials.length === 0) {
       return enabled;
     }

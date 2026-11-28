@@ -1,14 +1,38 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
 import { createEngineApp } from './app.ts';
 
-const PORT = Number(process.env.ENGINE_PORT || process.env.PORT || 8080);
+const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 3000);
 
 async function main() {
-  const { app, engine } = createEngineApp();
+  const { app, engine } = createEngineApp({ httpPort: PORT });
+
+  const candidateDists = [
+    path.resolve(process.cwd(), 'panel', 'dist'),
+    path.resolve(process.cwd(), 'dist'),
+  ];
+  const distDir = candidateDists.find((d) => fs.existsSync(path.join(d, 'index.html')));
+  if (distDir) {
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req, res, next) => {
+      if (
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/live/') ||
+        req.path === '/canal.m3u' ||
+        req.path === '/epg.xml'
+      ) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
 
   const server = app.listen(PORT, '0.0.0.0', async () => {
     console.log(`MI CANAL TV Engine escuchando en http://0.0.0.0:${PORT}`);
-    console.log(`Receptor RTMP configurado en puerto ${engine.rtmpPort}`);
+    console.log(`Receptor RTMP configurado en puerto ${engine.rtmpPort}/${engine.rtmpApp}`);
     try {
       await engine.autoResumeIfNeeded();
     } catch (err) {

@@ -12,6 +12,7 @@ import type {
   RtmpConfigResponse,
   ScheduleBlock,
   SystemStatsResponse,
+  UserRole,
 } from '../../shared/types.ts';
 import { planScheduleWithGemini } from './aiPlanner.ts';
 import { FfmpegBroadcastEngine } from './ffmpegEngine.ts';
@@ -24,14 +25,18 @@ import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   createAdminSessionToken,
+  decodeAndVerifySessionToken,
   ensurePathInsideDir,
+  getSessionCookieName,
   hashAdminPassword,
+  hashPasswordWithSalt,
   parseCookieHeader,
+  sanitizeInstanceId,
   timingSafeSecretEquals,
   validateExternalMediaUrl,
   verifyAdminPassword,
-  verifyAdminSessionToken,
   verifyFirebaseIdToken,
+  verifyPasswordWithSalt,
   type CertProvider,
   type DnsResolver,
 } from './security.ts';
@@ -39,15 +44,26 @@ import { EngineStateStore, generateRecordId } from './stateStore.ts';
 import { getChannelLocalClock, normalizeTimeZone } from './timeUtils.ts';
 import { extractYouTubeVideoId, validateYouTubeVideo } from './youtube.ts';
 
+interface AuthenticatedRequest extends Request {
+  authRole?: UserRole;
+  authUsername?: string;
+}
+
 export interface CreateEngineAppOptions {
   dataDir?: string;
+  uploadsDir?: string;
   hlsDir?: string;
+  httpPort?: number;
+  instanceId?: string;
   rtmpPort?: number;
+  rtmpApp?: string;
   rtmpHost?: string;
   adminApiKey?: string;
+  sessionSecret?: string;
   geminiApiKey?: string;
   allowFileUploads?: boolean;
   maxUploadMb?: number;
+  clientMaxStorageMb?: number;
   hlsTimeSec?: number;
   watchdogIntervalMs?: number;
   watchdogStaleMs?: number;
@@ -63,6 +79,20 @@ export interface CreateEngineAppOptions {
   enablePublicTunnel?: boolean;
 }
 
+const CLIENT_FORBIDDEN_CHANNEL_FIELDS = [
+  'publicStreamBaseUrl',
+  'rtmpPublicHost',
+  'rtmpPort',
+  'rtmpApp',
+  'videoWidth',
+  'videoHeight',
+  'videoBitrateKbps',
+  'audioBitrateKbps',
+  'hlsSegmentSeconds',
+  'audioNormalizationEnabled',
+  'audioNormalization',
+] as const;
+
 const ChannelUpdateSchema = z.object({
   name: z.string().trim().min(1).max(80).optional(),
   description: z.string().trim().max(300).optional(),
@@ -74,7 +104,10 @@ const ChannelUpdateSchema = z.object({
   autoResumeOnBoot: z.boolean().optional(),
   returnToAutoAfterLive: z.boolean().optional(),
   audioNormalization: z.boolean().optional(),
+  audioNormalizationEnabled: z.boolean().optional(),
   commercialEveryN: z.number().int().min(0).max(20).optional(),
+  bumperEnabled: z.boolean().optional(),
+  bumperEveryN: z.number().int().min(0).max(20).optional(),
   overlay: z
     .object({
       enabled: z.boolean().optional(),
@@ -87,6 +120,33 @@ const ChannelUpdateSchema = z.object({
     .optional(),
 });
 
+const TickerUpdateSchema = z.object({
+  tickerEnabled: z.boolean().optional(),
+  tickerText: z.string().trim().max(140).optional(),
+  enabled: z.boolean().optional(),
+  text: z.string().trim().max(140).optional(),
+});
+
+const ClientAccessSaveSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'El usuario debe tener al menos 3 caracteres.')
+    .max(64, 'El usuario no puede superar 64 caracteres.')
+    .regex(/^[a-zA-Z0-9._@-]+$/, 'El usuario solo admite letras, números y . _ @ -'),
+  password: z.string().max(128).optional().default(''),
+  expiresAt: z.string().trim().nullable().optional(),
+  purgeOnExpire: z.boolean().optional().default(false),
+});
+
+const ClientAccessToggleSchema = z.object({
+  enabled: z.boolean().optional(),
+});
+
+const RevokeSessionsSchema = z.object({
+  scope: z.enum(['all', 'client', 'owner']).optional().default('all'),
+});
+
 const ValidateUrlSchema = z.object({
   url: z.string().trim().min(8).max(1000),
 });
@@ -96,7 +156,8 @@ const AddContentUrlSchema = z.object({
   title: z.string().trim().max(160).optional().default(''),
   coverUrl: z.string().trim().max(1000).optional().default(''),
   enabled: z.boolean().optional().default(true),
-  isCommercial: z.boolean().optional().default(false),
+  isCommercial: z.boolean().optional(),
+  isBumper: z.boolean().optional(),
 });
 
 const PatchContentSchema = z.object({
@@ -104,6 +165,7 @@ const PatchContentSchema = z.object({
   coverUrl: z.string().trim().max(1000).optional(),
   enabled: z.boolean().optional(),
   isCommercial: z.boolean().optional(),
+  isBumper: z.boolean().optional(),
 });
 
 const ReorderSchema = z.object({
@@ -216,24 +278,70 @@ function computeDirectoryUsage(dirPath: string): { bytes: number; fileCount: num
   return { bytes, fileCount };
 }
 
+function readLinuxMemAvailableBytes(): number | null {
+  try {
+    if (process.platform !== 'linux' || !fs.existsSync('/proc/meminfo')) return null;
+    const raw = fs.readFileSync('/proc/meminfo', 'utf-8');
+    const match = raw.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+    if (!match) return null;
+    const kb = Number(match[1]);
+    return Number.isFinite(kb) && kb >= 0 ? kb * 1024 : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearDirectoryContents(dirPath: string): void {
+  try {
+    if (!fs.existsSync(dirPath)) return;
+    for (const entry of fs.readdirSync(dirPath)) {
+      const target = path.join(dirPath, entry);
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch {
+        // ignore individual unlink failures
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function createEngineApp(options: CreateEngineAppOptions = {}) {
-  const dataDir = path.resolve(
-    options.dataDir || process.env.ENGINE_DATA_DIR || path.join(process.cwd(), 'data', 'engine')
-  );
+  const explicitDataDir = options.dataDir || process.env.DATA_DIR || process.env.ENGINE_DATA_DIR;
+  const dataDir = path.resolve(explicitDataDir || path.join(process.cwd(), 'data', 'engine'));
+  const uploadsDirOption = options.uploadsDir || process.env.UPLOAD_STORAGE_DIR || undefined;
   const hlsDir = path.resolve(
-    options.hlsDir || process.env.HLS_OUTPUT_DIR || path.join(process.cwd(), 'data', 'hls')
+    options.hlsDir ||
+      process.env.HLS_OUTPUT_DIR ||
+      (explicitDataDir ? path.join(dataDir, 'hls') : path.join(process.cwd(), 'data', 'hls'))
   );
   const allowFileUploads =
     options.allowFileUploads ??
     (process.env.ALLOW_FILE_UPLOADS ? process.env.ALLOW_FILE_UPLOADS === 'true' : true);
   const maxUploadMb = options.maxUploadMb ?? Math.max(10, Number(process.env.MAX_UPLOAD_MB || 2048));
-  const rtmpHost = (options.rtmpHost || process.env.RTMP_HOST || '127.0.0.1').trim();
+  const rawQuotaMb =
+    options.clientMaxStorageMb ??
+    (process.env.CLIENT_MAX_STORAGE_MB ? Number(process.env.CLIENT_MAX_STORAGE_MB) : 0);
+  const clientMaxStorageMb =
+    Number.isFinite(rawQuotaMb) && rawQuotaMb > 0 ? rawQuotaMb : 0;
+  const clientMaxStorageBytes =
+    clientMaxStorageMb > 0 ? Math.round(clientMaxStorageMb * 1024 * 1024) : 0;
 
-  const store = new EngineStateStore(dataDir);
+  const rtmpHost = (options.rtmpHost || process.env.RTMP_HOST || '127.0.0.1').trim();
+  const instanceId = sanitizeInstanceId(
+    options.instanceId ||
+      process.env.INSTANCE_ID ||
+      String(options.httpPort || process.env.PORT || process.env.ENGINE_PORT || 3000)
+  );
+  const sessionCookieName = getSessionCookieName(instanceId);
+
+  const store = new EngineStateStore(dataDir, { uploadsDir: uploadsDirOption });
   const engine = new FfmpegBroadcastEngine({
     store,
     hlsDir,
     rtmpPort: options.rtmpPort,
+    rtmpApp: options.rtmpApp,
     hlsTimeSec: options.hlsTimeSec,
     watchdogIntervalMs: options.watchdogIntervalMs,
     watchdogStaleMs: options.watchdogStaleMs,
@@ -276,7 +384,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-Admin-Key, X-Requested-With'
+          'Content-Type, Authorization, X-Admin-Key, X-Engine-Secret, X-Requested-With'
         );
       }
       if (req.method === 'OPTIONS') {
@@ -316,8 +424,26 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     app.use(['/live', '/canal.m3u', '/epg.xml'], mediaLimiter);
   }
 
+  const loginLimiter = options.disableRateLimit
+    ? (_req: Request, _res: Response, next: NextFunction) => next()
+    : rateLimit({
+        windowMs: 15 * 60 * 1000,
+        max: 15,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: {
+          error: 'Demasiados intentos de inicio de sesión. Espera 15 minutos antes de volver a intentar.',
+        },
+      });
+
   const getEnvAdminKey = (): string =>
-    (options.adminApiKey ?? process.env.ADMIN_API_KEY ?? '').trim();
+    (
+      options.adminApiKey ??
+      process.env.OWNER_PASSWORD ??
+      process.env.ADMIN_API_KEY ??
+      process.env.ENGINE_API_SECRET ??
+      ''
+    ).trim();
 
   const getAuthMode = (): 'env' | 'claimed' | 'unclaimed' => {
     if (getEnvAdminKey()) return 'env';
@@ -341,11 +467,14 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
   };
 
   const getSessionSecretMaterial = (): string => {
-    const explicitSessionSecret = (process.env.SESSION_SECRET || '').trim();
+    const explicitSessionSecret = (options.sessionSecret ?? process.env.SESSION_SECRET ?? '').trim();
+    const persistedSigningKey = (store.getState().sessionSigningKey || '').trim();
     const envKey = getEnvAdminKey();
     const claimedHash = store.getState().claimedAdminHash || '';
     const projectId = options.firebaseProjectId || process.env.FIREBASE_PROJECT_ID || '';
-    return [explicitSessionSecret, envKey, claimedHash, projectId].filter(Boolean).join('|');
+    return [explicitSessionSecret, persistedSigningKey, envKey, claimedHash, projectId]
+      .filter(Boolean)
+      .join('|');
   };
 
   const hasValidCsrfCheck = (req: Request): boolean => {
@@ -357,11 +486,11 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     if (requestedWith === 'MiCanalTV-Panel') {
       return true;
     }
-    const origin = String(req.headers.origin || '').trim();
     const expectedHost = (
       String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() ||
       String(req.get('host') || '').trim()
     ).toLowerCase();
+    const origin = String(req.headers.origin || '').trim();
     if (origin && expectedHost) {
       try {
         if (new URL(origin).host.toLowerCase() === expectedHost) {
@@ -370,18 +499,30 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       } catch {
         // invalid origin
       }
+      return false;
+    }
+    const referer = String(req.headers.referer || '').trim();
+    if (referer && expectedHost) {
+      try {
+        if (new URL(referer).host.toLowerCase() === expectedHost) {
+          return true;
+        }
+      } catch {
+        // invalid referer
+      }
+      return false;
     }
     return false;
   };
 
-  const verifyDirectAdminCredentials = async (
+  const verifyDirectOwnerCredentials = async (
     req: Request,
     bodyAdminKey?: string
   ): Promise<'key' | 'firebase' | null> => {
     const envKey = getEnvAdminKey();
     const claimedHash = store.getState().claimedAdminHash;
 
-    const headerKey = String(req.headers['x-admin-key'] || '').trim();
+    const headerKey = String(req.headers['x-admin-key'] || req.headers['x-engine-secret'] || '').trim();
     const authHeader = String(req.headers.authorization || '').trim();
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
@@ -415,35 +556,163 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     return null;
   };
 
-  // Strict Admin Auth Middleware (constant-time secret OR scrypt claimed password OR verified Firebase JWT OR signed HttpOnly session cookie)
-  const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    const directKind = await verifyDirectAdminCredentials(req);
-    if (directKind) {
-      next();
-      return;
-    }
+  let expirationCheckInFlight: Promise<void> | null = null;
 
-    // 3. Persistent signed HttpOnly session cookie (survives reload, WiFi/cellular switch, and idle)
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const sessionToken = cookies[ADMIN_SESSION_COOKIE_NAME];
-    if (sessionToken && verifyAdminSessionToken(sessionToken, getSessionSecretMaterial())) {
-      if (!hasValidCsrfCheck(req)) {
-        res.status(403).json({
-          error: 'Solicitud bloqueada por validación de origen de sesión.',
-        });
-        return;
+  const purgeClientAndAllData = async (reason: string): Promise<void> => {
+    await engine.stopAll();
+    for (const [id, session] of chunkSessions.entries()) {
+      chunkSessions.delete(id);
+      try {
+        if (fs.existsSync(session.partPath)) fs.unlinkSync(session.partPath);
+      } catch {
+        // ignore
       }
-      next();
+    }
+    clearDirectoryContents(store.uploadsDir);
+    clearDirectoryContents(store.cacheDir);
+    store.resetChannelForClientPurge();
+    engine.writeTickerTextFileAtomic('');
+    store.addEvent(
+      'warn',
+      'security',
+      `Purga total ejecutada (${reason}): emisión detenida, videos eliminados del disco, biblioteca/parrilla/cintillo limpiados, clave RTMP rotada y acceso de cliente borrado.`
+    );
+  };
+
+  const checkAndEnforceClientExpiration = async (): Promise<void> => {
+    if (expirationCheckInFlight) return expirationCheckInFlight;
+    const run = (async () => {
+      const ca = store.getState().clientAccess;
+      if (!ca || !ca.enabled || !ca.expiresAt) return;
+      const expMs = Date.parse(ca.expiresAt);
+      if (!Number.isFinite(expMs) || Date.now() < expMs) return;
+
+      if (ca.purgeOnExpire) {
+        await purgeClientAndAllData('vencimiento automático con borrado');
+      } else {
+        store.setClientAccess({
+          ...ca,
+          enabled: false,
+          updatedAt: new Date().toISOString(),
+        });
+        store.bumpClientSessionVersion();
+        await engine.stopAll();
+        store.addEvent(
+          'warn',
+          'security',
+          'Acceso de cliente suspendido automáticamente por fecha de vencimiento. La emisión se detuvo conservando sus videos y parrilla intactos.'
+        );
+      }
+    })();
+    expirationCheckInFlight = run;
+    try {
+      await run;
+    } finally {
+      expirationCheckInFlight = null;
+    }
+  };
+
+  const expirationTimer = setInterval(() => {
+    checkAndEnforceClientExpiration().catch(() => {});
+  }, 30000);
+  expirationTimer.unref?.();
+
+  const originalDestroy = engine.destroy.bind(engine);
+  engine.destroy = () => {
+    clearInterval(expirationTimer);
+    originalDestroy();
+  };
+
+  const resolveRequestSession = async (
+    req: Request
+  ): Promise<{ role: UserRole; username: string; viaCookie: boolean } | null> => {
+    await checkAndEnforceClientExpiration();
+
+    const directKind = await verifyDirectOwnerCredentials(req);
+    if (directKind) {
+      return { role: 'owner', username: 'propietario', viaCookie: false };
+    }
+
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const sessionToken = cookies[sessionCookieName] || cookies[ADMIN_SESSION_COOKIE_NAME];
+    if (!sessionToken) return null;
+
+    const payload = decodeAndVerifySessionToken(sessionToken, getSessionSecretMaterial());
+    if (!payload) return null;
+
+    const state = store.getState();
+    if (payload.role === 'owner') {
+      if (payload.sv !== state.ownerSessionVersion) return null;
+      return { role: 'owner', username: payload.username || 'propietario', viaCookie: true };
+    }
+
+    // Client session validation
+    if (payload.role === 'client') {
+      const ca = state.clientAccess;
+      if (!ca || !ca.enabled) return null;
+      if (payload.sv !== state.clientSessionVersion) return null;
+      return { role: 'client', username: ca.username, viaCookie: true };
+    }
+
+    return null;
+  };
+
+  // Strict Auth Middleware (owner OR enabled non-expired client via signed HttpOnly cookie / owner secret / Firebase JWT)
+  const requireAdmin = async (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): Promise<void> => {
+    const resolved = await resolveRequestSession(req);
+    if (!resolved) {
+      res.status(401).json({
+        error:
+          getAuthMode() === 'unclaimed'
+            ? 'Acceso privado pendiente de configuración inicial. Define tu clave de propietario.'
+            : 'Acceso denegado. Inicia sesión nuevamente para continuar.',
+        authMode: getAuthMode(),
+      });
       return;
     }
 
-    res.status(401).json({
-      error:
-        getAuthMode() === 'unclaimed'
-          ? 'Acceso privado pendiente de configuración inicial. Define tu clave de administrador.'
-          : 'Acceso denegado. Clave privada o sesión de administrador inválida.',
-      authMode: getAuthMode(),
-    });
+    if (resolved.viaCookie && !hasValidCsrfCheck(req)) {
+      res.status(403).json({
+        error: 'Solicitud bloqueada por validación de origen de sesión.',
+      });
+      return;
+    }
+
+    req.authRole = resolved.role;
+    req.authUsername = resolved.username;
+    next();
+  };
+
+  const requireOwner = (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): void => {
+    if (req.authRole !== 'owner') {
+      res.status(403).json({
+        error: 'Acceso restringido. Esta acción solo está permitida para el Propietario.',
+      });
+      return;
+    }
+    next();
+  };
+
+  const checkStorageQuota = (
+    additionalBytes = 0
+  ): { exceeded: boolean; usedBytes: number; maxBytes: number } => {
+    if (clientMaxStorageBytes <= 0) {
+      return { exceeded: false, usedBytes: 0, maxBytes: 0 };
+    }
+    const usage = computeDirectoryUsage(store.uploadsDir);
+    return {
+      exceeded: usage.bytes + additionalBytes > clientMaxStorageBytes,
+      usedBytes: usage.bytes,
+      maxBytes: clientMaxStorageBytes,
+    };
   };
 
   const ALLOWED_VIDEO_EXTS = new Set([
@@ -494,6 +763,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     nextChunkIndex: number;
     title: string;
     coverUrl: string;
+    isBumper: boolean;
     restoreMediaId?: string;
     createdAt: number;
     updatedAt: number;
@@ -522,15 +792,141 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
   // PUBLIC HEALTH & AUTH BOOTSTRAP ROUTES
   // ============================================================
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'MI CANAL TV Engine' });
+    res.json({ ok: true, service: 'MI CANAL TV Engine', instanceId });
   });
 
-  app.get('/api/auth/mode', (_req, res) => {
+  app.get('/api/auth/mode', async (_req, res) => {
+    await checkAndEnforceClientExpiration();
+    const ca = store.getState().clientAccess;
     res.json({
       authMode: getAuthMode(),
       allowFileUploads,
+      clientEnabled: Boolean(ca && ca.enabled),
+      hasClientConfigured: Boolean(ca),
+      instanceId,
     });
   });
+
+  const handleLogin = async (req: Request, res: Response) => {
+    await checkAndEnforceClientExpiration();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const requestedRole = typeof body.role === 'string' ? body.role.trim().toLowerCase() : '';
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const adminKey =
+      typeof body.adminKey === 'string'
+        ? body.adminKey
+        : typeof body.secret === 'string'
+          ? body.secret
+          : requestedRole === 'owner' && password
+            ? password
+            : !username && password
+              ? password
+              : undefined;
+
+    // Client role login flow
+    if (requestedRole === 'client' || (username && requestedRole !== 'owner')) {
+      const ca = store.getState().clientAccess;
+      if (!ca) {
+        res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+        return;
+      }
+      const userMatches = timingSafeSecretEquals(username.toLowerCase(), ca.username.toLowerCase());
+      const passMatches = verifyPasswordWithSalt(password, ca.passwordHash, ca.passwordSalt);
+      if (!userMatches || !passMatches) {
+        res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+        return;
+      }
+      if (!ca.enabled) {
+        res.status(403).json({
+          error: 'Tu acceso de cliente está suspendido o vencido. Contacta al propietario.',
+        });
+        return;
+      }
+      const token = createAdminSessionToken(getSessionSecretMaterial(), {
+        role: 'client',
+        sessionVersion: store.getState().clientSessionVersion,
+        username: ca.username,
+        authKind: 'client',
+      });
+      res.setHeader(
+        'Set-Cookie',
+        buildSessionCookieHeader(token, isHttpsRequest(req), sessionCookieName)
+      );
+      res.json({
+        ok: true,
+        role: 'client',
+        username: ca.username,
+        authKind: 'client',
+      });
+      return;
+    }
+
+    // Owner role login flow (master key / env key / claimed password / Firebase token)
+    const verifiedKind = await verifyDirectOwnerCredentials(req, adminKey);
+    if (!verifiedKind) {
+      res.status(401).json({
+        error:
+          getAuthMode() === 'unclaimed'
+            ? 'Acceso privado pendiente de configuración inicial. Define tu clave de propietario.'
+            : 'Acceso denegado. Clave privada o sesión de propietario inválida.',
+        authMode: getAuthMode(),
+      });
+      return;
+    }
+
+    const sessionToken = createAdminSessionToken(getSessionSecretMaterial(), {
+      role: 'owner',
+      sessionVersion: store.getState().ownerSessionVersion,
+      username: 'propietario',
+      authKind: verifiedKind,
+    });
+    res.setHeader(
+      'Set-Cookie',
+      buildSessionCookieHeader(sessionToken, isHttpsRequest(req), sessionCookieName)
+    );
+    res.json({
+      ok: true,
+      role: 'owner',
+      username: 'propietario',
+      authKind: verifiedKind,
+    });
+  };
+
+  app.post('/api/auth/login', loginLimiter, handleLogin);
+
+  app.get('/api/auth/me', async (req, res) => {
+    const resolved = await resolveRequestSession(req);
+    const ca = store.getState().clientAccess;
+    if (!resolved) {
+      res.status(401).json({
+        authenticated: false,
+        authMode: getAuthMode(),
+        clientEnabled: Boolean(ca && ca.enabled),
+      });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      role: resolved.role,
+      username: resolved.username,
+      authMode: getAuthMode(),
+      clientEnabled: Boolean(ca && ca.enabled),
+      ...(resolved.role === 'owner' ? { instanceId, cookieName: sessionCookieName } : {}),
+    });
+  });
+
+  const handleLogout = (req: Request, res: Response) => {
+    const https = isHttpsRequest(req);
+    const cookiesToClear = [buildClearSessionCookieHeader(https, sessionCookieName)];
+    if (sessionCookieName !== ADMIN_SESSION_COOKIE_NAME) {
+      cookiesToClear.push(buildClearSessionCookieHeader(https, ADMIN_SESSION_COOKIE_NAME));
+    }
+    res.setHeader('Set-Cookie', cookiesToClear);
+    res.json({ ok: true });
+  };
+
+  app.post('/api/auth/logout', handleLogout);
 
   app.post('/api/admin/bootstrap', (req, res) => {
     if (getAuthMode() !== 'unclaimed') {
@@ -548,39 +944,23 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     }
     const hashed = hashAdminPassword(parsed.data.adminKey);
     store.setClaimedAdminHash(hashed);
-    store.addEvent('info', 'security', 'Clave privada inicial del administrador registrada con éxito.');
-    const sessionToken = createAdminSessionToken(getSessionSecretMaterial(), { authKind: 'key' });
-    res.setHeader('Set-Cookie', buildSessionCookieHeader(sessionToken, isHttpsRequest(req)));
-    res.status(201).json({ ok: true, authMode: 'claimed' });
-  });
-
-  app.post('/api/admin/session/login', async (req, res) => {
-    const bodyAdminKey =
-      req.body && typeof req.body === 'object' && typeof (req.body as { adminKey?: unknown }).adminKey === 'string'
-        ? (req.body as { adminKey: string }).adminKey
-        : undefined;
-    const verifiedKind = await verifyDirectAdminCredentials(req, bodyAdminKey);
-    if (!verifiedKind) {
-      res.status(401).json({
-        error:
-          getAuthMode() === 'unclaimed'
-            ? 'Acceso privado pendiente de configuración inicial. Define tu clave de administrador.'
-            : 'Acceso denegado. Clave privada o sesión de administrador inválida.',
-        authMode: getAuthMode(),
-      });
-      return;
-    }
+    store.addEvent('info', 'security', 'Clave privada inicial del propietario registrada con éxito.');
     const sessionToken = createAdminSessionToken(getSessionSecretMaterial(), {
-      authKind: verifiedKind,
+      role: 'owner',
+      sessionVersion: store.getState().ownerSessionVersion,
+      username: 'propietario',
+      authKind: 'key',
     });
-    res.setHeader('Set-Cookie', buildSessionCookieHeader(sessionToken, isHttpsRequest(req)));
-    res.json({ ok: true, authKind: verifiedKind });
+    res.setHeader(
+      'Set-Cookie',
+      buildSessionCookieHeader(sessionToken, isHttpsRequest(req), sessionCookieName)
+    );
+    res.status(201).json({ ok: true, authMode: 'claimed', role: 'owner' });
   });
 
-  app.post('/api/admin/session/logout', (req, res) => {
-    res.setHeader('Set-Cookie', buildClearSessionCookieHeader(isHttpsRequest(req)));
-    res.json({ ok: true });
-  });
+  // Backward-compatible session endpoints
+  app.post('/api/admin/session/login', loginLimiter, handleLogin);
+  app.post('/api/admin/session/logout', handleLogout);
 
   // ============================================================
   // PUBLIC REAL BROADCAST OUTPUT ROUTES (HLS, M3U, XMLTV EPG)
@@ -702,12 +1082,16 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
   // ============================================================
   // PROTECTED ADMIN ROUTES (/api/admin/*)
   // ============================================================
-  app.get('/api/admin/status', requireAdmin, (req, res) => {
+  app.get('/api/admin/status', requireAdmin, (req: AuthenticatedRequest, res) => {
     const state = store.getState();
     const snap = engine.getRuntimeSnapshot();
     const clock = getChannelLocalClock(state.channel.timezone);
     const tunnelUrl = publicTunnel?.getPublicUrl() || null;
     const baseUrl = resolvePublicBaseUrl(req, tunnelUrl);
+    const isOwner = req.authRole === 'owner';
+    const visibleEvents = isOwner
+      ? state.events.slice(0, 30)
+      : state.events.filter((e) => e.category !== 'security' && e.category !== 'ai').slice(0, 30);
 
     const response: EngineStatusResponse = {
       status: snap.status,
@@ -735,12 +1119,22 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       telemetry: snap.telemetry,
       watchdogRecoveries: snap.watchdogRecoveries,
       allowFileUploads,
-      aiConfigured: Boolean(getEffectiveGeminiKey()),
+      aiConfigured: isOwner ? Boolean(getEffectiveGeminiKey()) : false,
       authMode: getAuthMode(),
       publicBaseUrl: baseUrl,
       isPrivateDevPreview: isPrivateDevPreviewUrl(baseUrl),
       publicTunnelStatus: publicTunnel ? publicTunnel.getStatus() : 'off',
       publicTunnelUrl: tunnelUrl,
+      role: req.authRole || 'owner',
+      username: req.authUsername,
+      recentEvents: visibleEvents,
+      ...(isOwner
+        ? {
+            geminiConfigured: Boolean(getEffectiveGeminiKey()),
+            instanceId,
+            cookieName: sessionCookieName,
+          }
+        : {}),
     };
 
     res.json(response);
@@ -751,14 +1145,14 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     res.json(store.getState().channel);
   });
 
-  app.get('/api/admin/system-stats', requireAdmin, (_req, res) => {
+  app.get('/api/admin/system-stats', requireAdmin, requireOwner, (_req, res) => {
     let totalBytes = 0;
     let availableBytes = 0;
     let usedBytes = 0;
     let usedPercent = 0;
 
     try {
-      const statfs = fs.statfsSync(store.dataDir);
+      const statfs = fs.statfsSync(store.uploadsDir);
       const bsize = Number(statfs.bsize || 4096);
       const blocks = Number(statfs.blocks || 0);
       const bavail = Number(statfs.bavail || 0);
@@ -778,10 +1172,16 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
 
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
-    const usedMem = Math.max(0, totalMem - freeMem);
+    const linuxAvailMem = readLinuxMemAvailableBytes();
+    const effectiveAvailMem = linuxAvailMem !== null ? linuxAvailMem : freeMem;
+    const usedMem = Math.max(0, totalMem - effectiveAvailMem);
     const memUsedPercent =
       totalMem > 0 ? Math.min(100, Math.round((usedMem / totalMem) * 1000) / 10) : 0;
     const processRssBytes = process.memoryUsage().rss;
+    const quotaUsedPercent =
+      clientMaxStorageBytes > 0
+        ? Math.min(100, Math.round((uploadsUsage.bytes / clientMaxStorageBytes) * 1000) / 10)
+        : null;
 
     const payload: SystemStatsResponse = {
       timestampIso: new Date().toISOString(),
@@ -792,16 +1192,28 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
         usedPercent,
         uploadsBytes: uploadsUsage.bytes,
         uploadsCount: uploadsUsage.fileCount,
+        uploadsDir: store.uploadsDir,
         cacheBytes: cacheUsage.bytes,
         hlsBytes: hlsUsage.bytes,
         alertHighUsage: usedPercent >= 85,
+        diskWarning: usedPercent >= 85,
+        quotaMaxBytes: clientMaxStorageBytes > 0 ? clientMaxStorageBytes : null,
+        quotaUsedPercent,
       },
       memory: {
         totalBytes: totalMem,
         usedBytes: usedMem,
         freeBytes: freeMem,
+        availableBytes: effectiveAvailMem,
         usedPercent: memUsedPercent,
         processRssBytes,
+      },
+      cpu: {
+        loadAvg: (() => {
+          const [l1 = 0, l5 = 0, l15 = 0] = os.loadavg().map((v) => Math.round(v * 100) / 100);
+          return [l1, l5, l15] as [number, number, number];
+        })(),
+        cores: os.cpus().length || 1,
       },
       ffmpeg: engine.getProcessStats(),
     };
@@ -809,7 +1221,19 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     res.json(payload);
   });
 
-  app.put('/api/admin/channel', requireAdmin, async (req, res) => {
+  app.put('/api/admin/channel', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    if (req.authRole === 'client' && req.body && typeof req.body === 'object') {
+      const rawBody = req.body as Record<string, unknown>;
+      for (const forbidden of CLIENT_FORBIDDEN_CHANNEL_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(rawBody, forbidden) && rawBody[forbidden] !== undefined) {
+          res.status(403).json({
+            error: `Acceso denegado. El cliente no puede modificar el parámetro técnico "${forbidden}".`,
+          });
+          return;
+        }
+      }
+    }
+
     const parsed = ChannelUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -841,23 +1265,284 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       overlay: data.overlay ? { ...current.overlay, ...data.overlay } : current.overlay,
     });
 
-    const pipelineChanged =
-      current.audioNormalization !== updated.audioNormalization ||
-      current.commercialEveryN !== updated.commercialEveryN ||
-      current.logoUrl !== updated.logoUrl ||
-      current.overlay.enabled !== updated.overlay.enabled ||
-      current.overlay.showLogo !== updated.overlay.showLogo ||
-      current.overlay.logoPosition !== updated.overlay.logoPosition ||
-      current.overlay.showLiveBadge !== updated.overlay.showLiveBadge ||
-      current.overlay.tickerEnabled !== updated.overlay.tickerEnabled ||
-      current.overlay.tickerText !== updated.overlay.tickerText;
+    const tickerTextChangedOnly =
+      current.audioNormalization === updated.audioNormalization &&
+      current.commercialEveryN === updated.commercialEveryN &&
+      current.logoUrl === updated.logoUrl &&
+      current.overlay.enabled === updated.overlay.enabled &&
+      current.overlay.showLogo === updated.overlay.showLogo &&
+      current.overlay.logoPosition === updated.overlay.logoPosition &&
+      current.overlay.showLiveBadge === updated.overlay.showLiveBadge &&
+      current.overlay.tickerEnabled === updated.overlay.tickerEnabled &&
+      current.overlay.tickerText !== updated.overlay.tickerText &&
+      updated.overlay.tickerEnabled &&
+      Boolean(current.overlay.tickerText.trim()) &&
+      Boolean(updated.overlay.tickerText.trim());
 
-    if (pipelineChanged) {
-      engine.applyChannelConfigChange();
+    if (tickerTextChangedOnly) {
+      engine.updateLiveTickerText(updated.overlay.tickerText);
+    } else {
+      const pipelineChanged =
+        current.audioNormalization !== updated.audioNormalization ||
+        current.commercialEveryN !== updated.commercialEveryN ||
+        current.logoUrl !== updated.logoUrl ||
+        current.overlay.enabled !== updated.overlay.enabled ||
+        current.overlay.showLogo !== updated.overlay.showLogo ||
+        current.overlay.logoPosition !== updated.overlay.logoPosition ||
+        current.overlay.showLiveBadge !== updated.overlay.showLiveBadge ||
+        current.overlay.tickerEnabled !== updated.overlay.tickerEnabled ||
+        current.overlay.tickerText !== updated.overlay.tickerText;
+
+      if (pipelineChanged) {
+        engine.updateLiveTickerText(updated.overlay.tickerText);
+        engine.applyChannelConfigChange();
+      }
     }
 
     store.addEvent('info', 'engine', `Configuración del canal "${updated.name}" actualizada.`);
     res.json(updated);
+  });
+
+  // Live Hot-Reloadable Ticker Endpoint (Owner & Client)
+  app.put('/api/admin/ticker', requireAdmin, (req, res) => {
+    const parsed = TickerUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Datos del cintillo inválidos (máximo 140 caracteres).',
+      });
+      return;
+    }
+
+    const current = store.getState().channel;
+    const prevEnabled = current.overlay.tickerEnabled;
+    const prevText = current.overlay.tickerText;
+
+    const nextEnabled =
+      parsed.data.tickerEnabled ?? parsed.data.enabled ?? current.overlay.tickerEnabled;
+    const nextText =
+      parsed.data.tickerText ?? parsed.data.text ?? current.overlay.tickerText;
+
+    const updated = store.updateChannel({
+      overlay: {
+        ...current.overlay,
+        tickerEnabled: nextEnabled,
+        tickerText: nextText,
+      },
+    });
+
+    engine.updateLiveTickerText(updated.overlay.tickerText);
+
+    const needsPipelineReload =
+      prevEnabled !== updated.overlay.tickerEnabled ||
+      (updated.overlay.tickerEnabled &&
+        Boolean(prevText.trim()) !== Boolean(updated.overlay.tickerText.trim()));
+
+    if (needsPipelineReload) {
+      engine.applyChannelConfigChange();
+    }
+
+    store.addEvent(
+      'info',
+      'engine',
+      updated.overlay.tickerEnabled
+        ? `Cintillo en vivo actualizado: "${updated.overlay.tickerText || '(vacío)'}".`
+        : 'Cintillo en vivo desactivado.'
+    );
+
+    res.json({
+      ok: true,
+      tickerEnabled: updated.overlay.tickerEnabled,
+      tickerText: updated.overlay.tickerText,
+      hotReloaded: !needsPipelineReload,
+      overlay: updated.overlay,
+    });
+  });
+
+  // ============================================================
+  // OWNER-ONLY CLIENT ACCESS, SESSION REVOCATION & BACKUP ROUTES
+  // ============================================================
+  app.get('/api/admin/client-access', requireAdmin, requireOwner, async (_req, res) => {
+    await checkAndEnforceClientExpiration();
+    const state = store.getState();
+    res.json({
+      clientAccess: store.getClientAccessPublic(),
+      clientSessionVersion: state.clientSessionVersion,
+      ownerSessionVersion: state.ownerSessionVersion,
+    });
+  });
+
+  app.put('/api/admin/client-access', requireAdmin, requireOwner, async (req, res) => {
+    await checkAndEnforceClientExpiration();
+    const parsed = ClientAccessSaveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Credenciales de cliente inválidas.',
+      });
+      return;
+    }
+
+    const existing = store.getState().clientAccess;
+    const rawPassword = parsed.data.password || '';
+    if (!existing && rawPassword.length < 6) {
+      res.status(400).json({
+        error: 'Define una contraseña de al menos 6 caracteres para crear el acceso de cliente.',
+      });
+      return;
+    }
+    if (existing && rawPassword.length > 0 && rawPassword.length < 6) {
+      res.status(400).json({
+        error: 'La nueva contraseña del cliente debe tener al menos 6 caracteres.',
+      });
+      return;
+    }
+
+    let normalizedExpiresAt: string | null = null;
+    if (parsed.data.expiresAt && parsed.data.expiresAt.trim()) {
+      const ms = Date.parse(parsed.data.expiresAt.trim());
+      if (!Number.isFinite(ms)) {
+        res.status(400).json({ error: 'Fecha de vencimiento inválida.' });
+        return;
+      }
+      normalizedExpiresAt = new Date(ms).toISOString();
+    }
+
+    let passwordHash = existing?.passwordHash || '';
+    let passwordSalt = existing?.passwordSalt || '';
+    if (rawPassword.length >= 6) {
+      const hashed = hashPasswordWithSalt(rawPassword);
+      passwordHash = hashed.hash;
+      passwordSalt = hashed.salt;
+    }
+
+    const nowIso = new Date().toISOString();
+    // Spec: first-time creation auto-enables client; updating existing client preserves its enabled state
+    const nextEnabled = existing ? existing.enabled : true;
+    store.setClientAccess({
+      username: parsed.data.username,
+      passwordHash,
+      passwordSalt,
+      enabled: nextEnabled,
+      expiresAt: normalizedExpiresAt,
+      purgeOnExpire: Boolean(parsed.data.purgeOnExpire),
+      updatedAt: nowIso,
+    });
+
+    if (rawPassword.length >= 6 && existing) {
+      store.bumpClientSessionVersion();
+    }
+
+    store.addEvent(
+      'info',
+      'security',
+      existing
+        ? `Credenciales del cliente "${parsed.data.username}" actualizadas.`
+        : `Acceso de cliente "${parsed.data.username}" creado y habilitado automáticamente.`
+    );
+
+    res.json({
+      ok: true,
+      clientAccess: store.getClientAccessPublic(),
+    });
+  });
+
+  app.post('/api/admin/client-access/toggle', requireAdmin, requireOwner, async (req, res) => {
+    await checkAndEnforceClientExpiration();
+    const existing = store.getState().clientAccess;
+    if (!existing) {
+      res.status(400).json({ error: 'Primero crea las credenciales del cliente.' });
+      return;
+    }
+
+    const parsed = ClientAccessToggleSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Parámetro inválido.' });
+      return;
+    }
+
+    const nextEnabled = parsed.data.enabled ?? !existing.enabled;
+    store.setClientAccess({
+      ...existing,
+      enabled: nextEnabled,
+      updatedAt: new Date().toISOString(),
+    });
+
+    let broadcastStopped = false;
+    if (!nextEnabled) {
+      store.bumpClientSessionVersion();
+      await engine.stopAll();
+      broadcastStopped = true;
+      store.addEvent(
+        'warn',
+        'security',
+        `Acceso del cliente "${existing.username}" suspendido. Sesiones cerradas y emisión detenida conservando videos y parrilla.`
+      );
+    } else {
+      store.addEvent(
+        'info',
+        'security',
+        `Acceso del cliente "${existing.username}" reactivado.`
+      );
+    }
+
+    res.json({
+      ok: true,
+      clientAccess: store.getClientAccessPublic(),
+      broadcastStopped,
+    });
+  });
+
+  app.post('/api/admin/client-access/purge', requireAdmin, requireOwner, async (_req, res) => {
+    await purgeClientAndAllData('borrado manual por el propietario');
+    res.json({
+      ok: true,
+      purged: true,
+      clientAccess: null,
+    });
+  });
+
+  app.post('/api/admin/sessions/revoke-all', requireAdmin, requireOwner, (req, res) => {
+    const parsed = RevokeSessionsSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Alcance de revocación inválido.' });
+      return;
+    }
+    const scope = parsed.data.scope;
+    if (scope === 'client' || scope === 'all') {
+      store.bumpClientSessionVersion();
+    }
+    if (scope === 'owner' || scope === 'all') {
+      store.bumpOwnerSessionVersion();
+    }
+    const state = store.getState();
+    store.addEvent(
+      'warn',
+      'security',
+      scope === 'client'
+        ? 'Todas las sesiones del cliente fueron revocadas sin detener la transmisión.'
+        : 'Todas las sesiones activas (propietario y cliente) fueron revocadas sin detener la transmisión.'
+    );
+    res.json({
+      ok: true,
+      scope,
+      ownerSessionVersion: state.ownerSessionVersion,
+      clientSessionVersion: state.clientSessionVersion,
+    });
+  });
+
+  app.get('/api/admin/backup', requireAdmin, requireOwner, (_req, res) => {
+    const state = store.getState();
+    // Sanitized export: zero secrets (no rtmpStreamKey, runtimeGeminiKey, claimedAdminHash, passwordHash/Salt, sessionSigningKey)
+    const backup = {
+      exportedAt: new Date().toISOString(),
+      schemaVersion: 2,
+      instanceId,
+      channel: state.channel,
+      contents: state.contents.map(({ filePath: _fp, ...rest }) => rest),
+      schedule: state.schedule,
+    };
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="mi-canal-tv-respaldo.json"');
+    res.json(backup);
   });
 
   const annotateMediaItem = (item: MediaItem): MediaItem => ({
@@ -886,6 +1571,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     height: z.number().min(0).max(16384).optional().default(720),
     isLiveSource: z.boolean().optional(),
     isCommercial: z.boolean().optional().default(false),
+    isBumper: z.boolean().optional(),
   });
 
   const RestoreScheduleItemSchema = z.object({
@@ -905,7 +1591,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     schedule: z.array(RestoreScheduleItemSchema).max(500).optional().default([]),
   });
 
-  app.post('/api/admin/state/restore', requireAdmin, async (req, res) => {
+  app.post('/api/admin/state/restore', requireAdmin, requireOwner, async (req, res) => {
     const parsed = RestoreStateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Datos de restauración inválidos.' });
@@ -1206,6 +1892,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       const probe = await probeMediaWithFfprobe(parsed.data.url);
       const nowIso = new Date().toISOString();
       const existing = store.getState().contents;
+      const bumperFlag = Boolean(parsed.data.isBumper ?? parsed.data.isCommercial ?? false);
       const item: MediaItem = {
         id: generateRecordId('med'),
         title: (parsed.data.title || probe.suggestedTitle).slice(0, 160),
@@ -1221,6 +1908,8 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
         width: probe.width,
         height: probe.height,
         isLiveSource: probe.isLiveSource,
+        isCommercial: bumperFlag,
+        isBumper: bumperFlag,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -1327,6 +2016,14 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
         });
         return;
       }
+      const contentLen = Number(req.headers['content-length'] || 0);
+      const preQuota = checkStorageQuota(Number.isFinite(contentLen) && contentLen > 0 ? contentLen : 0);
+      if (preQuota.exceeded) {
+        res.status(413).json({
+          error: `Se superó la cuota máxima de almacenamiento asignada a este canal (${clientMaxStorageMb} MB). Elimina videos antiguos para liberar espacio.`,
+        });
+        return;
+      }
       upload.single('file')(req, res, (err) => {
         if (err) {
           res.status(400).json({
@@ -1348,10 +2045,26 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       }
 
       const safePath = ensurePathInsideDir(store.uploadsDir, file.path);
+      const postQuota = checkStorageQuota(0);
+      if (postQuota.exceeded) {
+        try {
+          if (fs.existsSync(safePath)) fs.unlinkSync(safePath);
+        } catch {
+          // ignore
+        }
+        res.status(413).json({
+          error: `Se superó la cuota máxima de almacenamiento asignada a este canal (${clientMaxStorageMb} MB).`,
+        });
+        return;
+      }
+
       try {
         const probe = await probeMediaWithFfprobe(safePath);
         const customTitle = String(req.body?.title || '').trim();
         const coverUrl = String(req.body?.coverUrl || '').trim();
+        const rawBumper = req.body?.isBumper ?? req.body?.isCommercial;
+        const bumperFlag =
+          rawBumper === true || rawBumper === 'true' || rawBumper === '1';
         if (coverUrl) {
           await validateExternalMediaUrl(coverUrl, {
             dnsResolver: options.dnsResolver,
@@ -1377,6 +2090,8 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
           width: probe.width,
           height: probe.height,
           isLiveSource: false,
+          isCommercial: bumperFlag,
+          isBumper: bumperFlag,
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -1403,6 +2118,8 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     totalSize: z.number().int().min(1).max(maxUploadBytes),
     title: z.string().trim().max(160).optional().default(''),
     coverUrl: z.string().trim().max(1000).optional().default(''),
+    isCommercial: z.boolean().optional(),
+    isBumper: z.boolean().optional(),
     restoreMediaId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
   });
 
@@ -1419,6 +2136,14 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     if (!parsed.success) {
       res.status(400).json({
         error: `Archivo inválido o supera el límite permitido (${maxUploadMb} MB).`,
+      });
+      return;
+    }
+
+    const quotaCheck = checkStorageQuota(parsed.data.totalSize);
+    if (quotaCheck.exceeded) {
+      res.status(413).json({
+        error: `Se superó la cuota máxima de almacenamiento asignada a este canal (${clientMaxStorageMb} MB). Elimina videos antiguos para liberar espacio.`,
       });
       return;
     }
@@ -1454,6 +2179,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       nextChunkIndex: 0,
       title: parsed.data.title || '',
       coverUrl: parsed.data.coverUrl || '',
+      isBumper: Boolean(parsed.data.isBumper ?? parsed.data.isCommercial ?? false),
       restoreMediaId: parsed.data.restoreMediaId,
       createdAt: now,
       updatedAt: now,
@@ -1580,6 +2306,18 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
 
     try {
       fs.renameSync(session.partPath, safePath);
+      const postQuota = checkStorageQuota(0);
+      if (postQuota.exceeded) {
+        try {
+          if (fs.existsSync(safePath)) fs.unlinkSync(safePath);
+        } catch {
+          // ignore
+        }
+        res.status(413).json({
+          error: `Se superó la cuota máxima de almacenamiento asignada a este canal (${clientMaxStorageMb} MB).`,
+        });
+        return;
+      }
       const probe = await probeMediaWithFfprobe(safePath);
       const nowIso = new Date().toISOString();
       const existing = store.getState().contents;
@@ -1642,6 +2380,8 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
         width: probe.width,
         height: probe.height,
         isLiveSource: false,
+        isCommercial: Boolean(session.isBumper),
+        isBumper: Boolean(session.isBumper),
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -1706,9 +2446,18 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       }
     }
 
+    const resolvedBumper =
+      parsed.data.isBumper !== undefined
+        ? parsed.data.isBumper
+        : parsed.data.isCommercial !== undefined
+          ? parsed.data.isCommercial
+          : Boolean(list[idx].isBumper ?? list[idx].isCommercial);
+
     const updated: MediaItem = {
       ...list[idx],
       ...parsed.data,
+      isCommercial: resolvedBumper,
+      isBumper: resolvedBumper,
       updatedAt: new Date().toISOString(),
     };
     const nextList = [...list];
@@ -1843,9 +2592,10 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
   app.get('/api/admin/rtmp', requireAdmin, (_req, res) => {
     const state = store.getState();
     const snap = engine.getRuntimeSnapshot();
-    const serverUrl = `rtmp://${rtmpHost}:${engine.rtmpPort}/live`;
+    const serverUrl = `rtmp://${rtmpHost}:${engine.rtmpPort}/${engine.rtmpApp}`;
     const resp: RtmpConfigResponse = {
       rtmpPort: engine.rtmpPort,
+      rtmpApp: engine.rtmpApp,
       rtmpServerUrl: serverUrl,
       streamKey: state.rtmpStreamKey,
       fullPushUrl: `${serverUrl}/${state.rtmpStreamKey}`,
@@ -1858,10 +2608,11 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
 
   app.post('/api/admin/rtmp/rotate-key', requireAdmin, async (_req, res) => {
     const newKey = await engine.rotateRtmpKeyHot();
-    const serverUrl = `rtmp://${rtmpHost}:${engine.rtmpPort}/live`;
+    const serverUrl = `rtmp://${rtmpHost}:${engine.rtmpPort}/${engine.rtmpApp}`;
     res.json({
       ok: true,
       streamKey: newKey,
+      rtmpApp: engine.rtmpApp,
       rtmpServerUrl: serverUrl,
       fullPushUrl: `${serverUrl}/${newKey}`,
     });
@@ -1948,13 +2699,18 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     res.json({ deleted: true, id });
   });
 
-  // Event Log
-  app.get('/api/admin/events', requireAdmin, (_req, res) => {
-    res.json(store.getState().events);
+  // Event Log (filtered for client role)
+  app.get('/api/admin/events', requireAdmin, (req: AuthenticatedRequest, res) => {
+    const allEvents = store.getState().events;
+    if (req.authRole === 'client') {
+      res.json(allEvents.filter((e) => e.category !== 'security' && e.category !== 'ai'));
+      return;
+    }
+    res.json(allEvents);
   });
 
-  // Optional Gemini AI Schedule Assistant
-  app.put('/api/admin/ai/key', requireAdmin, (req, res) => {
+  // Optional Gemini AI Schedule Assistant (Owner-only)
+  app.put('/api/admin/ai/key', requireAdmin, requireOwner, (req, res) => {
     const parsed = AiKeySchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Clave inválida.' });
@@ -1972,7 +2728,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     res.json({ ok: true, aiConfigured: Boolean(getEffectiveGeminiKey()) });
   });
 
-  app.post('/api/admin/ai/plan-schedule', requireAdmin, async (req, res) => {
+  app.post('/api/admin/ai/plan-schedule', requireAdmin, requireOwner, async (req, res) => {
     const parsed = AiPlanInputSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Escribe una instrucción de al menos 4 caracteres.' });
@@ -2009,7 +2765,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     }
   });
 
-  app.post('/api/admin/ai/apply-schedule', requireAdmin, (req, res) => {
+  app.post('/api/admin/ai/apply-schedule', requireAdmin, requireOwner, (req, res) => {
     const parsed = AiApplyScheduleSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Propuesta de bloques inválida.' });
@@ -2049,7 +2805,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     res.status(201).json({ ok: true, appliedCount: toCreate.length, schedule: saved });
   });
 
-  // Automated 1-Click 24/7 Self-Extracting Engine Installer Generator
+  // Automated 1-Click 24/7 Self-Extracting Engine Installer Generator (Owner-only)
   const InstallerInputSchema = z.object({
     platform: z.enum(['linux', 'windows']),
     cloudflareToken: z
@@ -2071,7 +2827,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       .default(''),
   });
 
-  app.post('/api/admin/deploy/installer', requireAdmin, async (req, res) => {
+  app.post('/api/admin/deploy/installer', requireAdmin, requireOwner, async (req, res) => {
     const parsed = InstallerInputSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({

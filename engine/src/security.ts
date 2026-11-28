@@ -284,6 +284,24 @@ export function verifyAdminPassword(password: string, storedHash: string): boole
   return crypto.timingSafeEqual(derived, expected);
 }
 
+export function hashPasswordWithSalt(password: string): { hash: string; salt: string } {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { hash, salt };
+}
+
+export function verifyPasswordWithSalt(password: string, storedHash: string, storedSalt: string): boolean {
+  if (!password || !storedHash || !storedSalt) return false;
+  try {
+    const derived = crypto.scryptSync(password, storedSalt, 64);
+    const expected = Buffer.from(storedHash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
 export function ensurePathInsideDir(baseDir: string, candidatePath: string): string {
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(candidatePath);
@@ -293,27 +311,66 @@ export function ensurePathInsideDir(baseDir: string, candidatePath: string): str
   return resolvedTarget;
 }
 
-// --- Persistent HttpOnly Signed Admin Session Cookie ---
+// --- Persistent HttpOnly Signed Role Session Cookie (Multi-Channel Isolated) ---
 export const ADMIN_SESSION_COOKIE_NAME = 'micanaltv_session';
 export const ADMIN_SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
 
 const EPHEMERAL_FALLBACK_SESSION_KEY = crypto.randomBytes(32).toString('hex');
 
+export function sanitizeInstanceId(raw: string | number | undefined): string {
+  const cleaned = String(raw ?? '3000')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned.slice(0, 32) || '3000';
+}
+
+export function getSessionCookieName(instanceId?: string | number): string {
+  if (instanceId === undefined || instanceId === null || String(instanceId).trim() === '') {
+    return ADMIN_SESSION_COOKIE_NAME;
+  }
+  return `${ADMIN_SESSION_COOKIE_NAME}_${sanitizeInstanceId(instanceId)}`;
+}
+
 function deriveSessionSigningKey(secretMaterial: string): Buffer {
   const material = secretMaterial || EPHEMERAL_FALLBACK_SESSION_KEY;
-  return crypto.createHmac('sha256', 'micanaltv-admin-session-key-v1').update(material, 'utf-8').digest();
+  return crypto
+    .createHmac('sha256', 'micanaltv-admin-session-key-v2')
+    .update(material, 'utf-8')
+    .digest();
+}
+
+export interface VerifiedSessionPayload {
+  v: number;
+  role: 'owner' | 'client';
+  sv: number;
+  username?: string;
+  authKind: 'key' | 'firebase' | 'client';
+  iat: number;
+  exp: number;
 }
 
 export function createAdminSessionToken(
   secretMaterial: string,
-  options: { ttlSec?: number; nowSec?: number; authKind?: 'key' | 'firebase' } = {}
+  options: {
+    ttlSec?: number;
+    nowSec?: number;
+    role?: 'owner' | 'client';
+    sessionVersion?: number;
+    username?: string;
+    authKind?: 'key' | 'firebase' | 'client';
+  } = {}
 ): string {
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   const ttlSec = options.ttlSec ?? ADMIN_SESSION_TTL_SEC;
-  const payload = {
-    v: 1,
-    sub: 'admin',
-    kind: options.authKind ?? 'key',
+  const role = options.role ?? 'owner';
+  const payload: VerifiedSessionPayload = {
+    v: 2,
+    role,
+    sv: Number.isInteger(options.sessionVersion) && (options.sessionVersion ?? 0) >= 1
+      ? options.sessionVersion!
+      : 1,
+    ...(options.username ? { username: options.username } : {}),
+    authKind: options.authKind ?? (role === 'client' ? 'client' : 'key'),
     iat: nowSec,
     exp: nowSec + ttlSec,
   };
@@ -325,18 +382,18 @@ export function createAdminSessionToken(
   return `${payloadB64}.${sig}`;
 }
 
-export function verifyAdminSessionToken(
+export function decodeAndVerifySessionToken(
   token: string,
   secretMaterial: string,
   options: { nowSec?: number } = {}
-): boolean {
-  if (!token || typeof token !== 'string') return false;
+): VerifiedSessionPayload | null {
+  if (!token || typeof token !== 'string') return null;
   const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0 || dotIdx !== token.lastIndexOf('.')) return false;
+  if (dotIdx <= 0 || dotIdx !== token.lastIndexOf('.')) return null;
 
   const payloadB64 = token.slice(0, dotIdx);
   const providedSig = token.slice(dotIdx + 1);
-  if (!payloadB64 || !providedSig) return false;
+  if (!payloadB64 || !providedSig) return null;
 
   try {
     const expectedSig = crypto
@@ -347,21 +404,53 @@ export function verifyAdminSessionToken(
     const bufA = Buffer.from(providedSig, 'utf-8');
     const bufB = Buffer.from(expectedSig, 'utf-8');
     if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
-      return false;
+      return null;
     }
 
-    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as {
-      v?: number;
-      sub?: string;
-      exp?: number;
-    };
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as Partial<
+      VerifiedSessionPayload & { sub?: string }
+    >;
     const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
-    if (parsed.v !== 1 || parsed.sub !== 'admin') return false;
-    if (!Number.isFinite(parsed.exp) || (parsed.exp ?? 0) <= nowSec) return false;
-    return true;
+    if (!Number.isFinite(parsed.exp) || (parsed.exp ?? 0) <= nowSec) return null;
+
+    if (parsed.v === 2 && (parsed.role === 'owner' || parsed.role === 'client')) {
+      return {
+        v: 2,
+        role: parsed.role,
+        sv: Number.isInteger(parsed.sv) && (parsed.sv ?? 0) >= 1 ? parsed.sv! : 1,
+        username: typeof parsed.username === 'string' ? parsed.username : undefined,
+        authKind:
+          parsed.authKind === 'firebase' || parsed.authKind === 'client'
+            ? parsed.authKind
+            : 'key',
+        iat: Number(parsed.iat || 0),
+        exp: Number(parsed.exp),
+      };
+    }
+
+    if (parsed.v === 1 && parsed.sub === 'admin') {
+      return {
+        v: 1,
+        role: 'owner',
+        sv: 1,
+        authKind: 'key',
+        iat: Number(parsed.iat || 0),
+        exp: Number(parsed.exp),
+      };
+    }
+
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function verifyAdminSessionToken(
+  token: string,
+  secretMaterial: string,
+  options: { nowSec?: number } = {}
+): boolean {
+  return decodeAndVerifySessionToken(token, secretMaterial, options) !== null;
 }
 
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
@@ -382,9 +471,13 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
   return result;
 }
 
-export function buildSessionCookieHeader(token: string, isHttps: boolean): string {
+export function buildSessionCookieHeader(
+  token: string,
+  isHttps: boolean,
+  cookieName = ADMIN_SESSION_COOKIE_NAME
+): string {
   const parts = [
-    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `${cookieName}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     `Max-Age=${ADMIN_SESSION_TTL_SEC}`,
@@ -397,9 +490,12 @@ export function buildSessionCookieHeader(token: string, isHttps: boolean): strin
   return parts.join('; ');
 }
 
-export function buildClearSessionCookieHeader(isHttps: boolean): string {
+export function buildClearSessionCookieHeader(
+  isHttps: boolean,
+  cookieName = ADMIN_SESSION_COOKIE_NAME
+): string {
   const parts = [
-    `${ADMIN_SESSION_COOKIE_NAME}=`,
+    `${cookieName}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',

@@ -6,19 +6,27 @@ services:
     container_name: mi-canal-tv-engine
     restart: unless-stopped
     ports:
-      - "${ENGINE_PORT:-8080}:8080"
-      - "${RTMP_PORT:-1935}:1935"
+      - "${PORT:-8080}:${PORT:-8080}"
+      - "${RTMP_PORT:-1935}:${RTMP_PORT:-1935}"
     environment:
-      - ENGINE_PORT=8080
-      - RTMP_PORT=1935
+      - PORT=${PORT:-8080}
+      - ENGINE_PORT=${PORT:-8080}
+      - INSTANCE_ID=${INSTANCE_ID:-8080}
+      - RTMP_PORT=${RTMP_PORT:-1935}
+      - RTMP_APP=${RTMP_APP:-live}
+      - OWNER_PASSWORD=${OWNER_PASSWORD:-}
       - ADMIN_API_KEY=${ADMIN_API_KEY:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:8080}
       - RTMP_HOST=${RTMP_HOST:-127.0.0.1}
       - PANEL_ORIGIN=${PANEL_ORIGIN:-}
       - ALLOW_FILE_UPLOADS=${ALLOW_FILE_UPLOADS:-true}
       - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-500}
+      - CLIENT_MAX_STORAGE_MB=${CLIENT_MAX_STORAGE_MB:-}
+      - DATA_DIR=/app/data/engine
       - ENGINE_DATA_DIR=/app/data/engine
+      - UPLOAD_STORAGE_DIR=/app/data/engine/uploads
       - HLS_OUTPUT_DIR=/app/data/hls
     volumes:
       - engine_data:/app/data/engine

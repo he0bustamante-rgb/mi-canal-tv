@@ -11,10 +11,12 @@ import type {
   MediaItem,
   ScheduleBlock,
   ScheduleTargetType,
+  UserRole,
 } from '../../../shared/types.ts';
 import { engineApi } from '../lib/api.ts';
 
 interface ProgramacionSectionProps {
+  role: UserRole;
   schedule: ScheduleBlock[];
   contents: MediaItem[];
   channelLocalDate: string;
@@ -24,6 +26,7 @@ interface ProgramacionSectionProps {
 }
 
 export function ProgramacionSection({
+  role,
   schedule,
   contents,
   channelLocalDate,
@@ -182,7 +185,7 @@ export function ProgramacionSection({
         {/* Manual Schedule Form */}
         <form
           onSubmit={handleCreateBlock}
-          className="lg:col-span-7 bg-[#111620] border border-[#222B3B] rounded-xl p-5 space-y-4"
+          className={`${role === 'owner' ? 'lg:col-span-7' : 'lg:col-span-12'} bg-[#111620] border border-[#222B3B] rounded-xl p-5 space-y-4`}
         >
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <CalendarClock className="w-4 h-4 text-[#38BDF8]" />
@@ -297,89 +300,91 @@ export function ProgramacionSection({
           </button>
         </form>
 
-        {/* Optional Gemini AI Schedule Assistant */}
-        <section className="lg:col-span-5 bg-[#111620] border border-[#222B3B] rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-bold text-white">
-              <Sparkles className="w-4 h-4 text-[#F59E0B]" />
-              <h3>Asistente de parrilla (Gemini IA opcional)</h3>
-            </div>
-            <span className={`text-xs font-semibold ${aiConfigured ? 'text-[#10B981]' : 'text-[#64748B]'}`}>
-              {aiConfigured ? 'Disponible' : 'No configurado'}
-            </span>
-          </div>
-
-          {aiConfigured ? (
-            <form onSubmit={handleAskAi} className="space-y-3">
-              <p className="text-xs text-[#94A3B8] leading-relaxed">
-                Propone horarios usando únicamente los contenidos reales activos en tu biblioteca (los identificadores inventados se descartan automáticamente).
-              </p>
-              <textarea
-                rows={3}
-                maxLength={600}
-                value={aiPrompt}
-                onChange={(e) => setAiPrompt(e.target.value)}
-                placeholder="Ej: Organiza la programación de hoy entre las 18:00 y 22:00 alternando los videos activos."
-                className="w-full rounded-lg bg-[#0A0D12] border border-[#263042] focus:border-[#F59E0B] focus:outline-none px-3.5 py-2.5 text-sm text-white placeholder:text-[#475569]"
-              />
-              <button
-                type="submit"
-                disabled={aiLoading || enabledContents.length === 0}
-                className="w-full min-h-[44px] rounded-lg bg-[#1A2232] hover:bg-[#242F44] border border-[#2F3C54] disabled:opacity-45 text-sm font-semibold text-white inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
+        {/* Optional Gemini AI Schedule Assistant (Owner only) */}
+        {role === 'owner' && (
+          <section className="lg:col-span-5 bg-[#111620] border border-[#222B3B] rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-white">
                 <Sparkles className="w-4 h-4 text-[#F59E0B]" />
-                {aiLoading ? 'Consultando Gemini...' : 'Proponer programación'}
-              </button>
-            </form>
-          ) : (
-            <p className="text-xs text-[#94A3B8] leading-relaxed">
-              Esta función es 100% opcional y el canal funciona completo sin ella. Para habilitarla en el servidor, define la variable de entorno <code className="text-[#CBD5E1]">GEMINI_API_KEY</code> en tu entorno o panel de secretos.
-            </p>
-          )}
+                <h3>Asistente de parrilla (Gemini IA opcional)</h3>
+              </div>
+              <span className={`text-xs font-semibold ${aiConfigured ? 'text-[#10B981]' : 'text-[#64748B]'}`}>
+                {aiConfigured ? 'Disponible' : 'No configurado'}
+              </span>
+            </div>
 
-          {aiPlan && (
-            <div className="pt-3 border-t border-[#1E2636] space-y-3">
-              <div className="text-xs text-[#CBD5E1]">
-                <strong className="text-white block mb-0.5">Propuesta ({aiPlan.model})</strong>
-                <span>{aiPlan.summary}</span>
-                {aiPlan.discardedCount > 0 && (
-                  <span className="block mt-1 text-[#F59E0B]">
-                    Se descartaron {aiPlan.discardedCount} bloque(s) por no coincidir con contenidos reales.
-                  </span>
+            {aiConfigured ? (
+              <form onSubmit={handleAskAi} className="space-y-3">
+                <p className="text-xs text-[#94A3B8] leading-relaxed">
+                  Propone horarios usando únicamente los contenidos reales activos en tu biblioteca (los identificadores inventados se descartan automáticamente).
+                </p>
+                <textarea
+                  rows={3}
+                  maxLength={600}
+                  value={aiPrompt}
+                  onChange={(e) => setAiPrompt(e.target.value)}
+                  placeholder="Ej: Organiza la programación de hoy entre las 18:00 y 22:00 alternando los videos activos."
+                  className="w-full rounded-lg bg-[#0A0D12] border border-[#263042] focus:border-[#F59E0B] focus:outline-none px-3.5 py-2.5 text-sm text-white placeholder:text-[#475569]"
+                />
+                <button
+                  type="submit"
+                  disabled={aiLoading || enabledContents.length === 0}
+                  className="w-full min-h-[44px] rounded-lg bg-[#1A2232] hover:bg-[#242F44] border border-[#2F3C54] disabled:opacity-45 text-sm font-semibold text-white inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 text-[#F59E0B]" />
+                  {aiLoading ? 'Consultando Gemini...' : 'Proponer programación'}
+                </button>
+              </form>
+            ) : (
+              <p className="text-xs text-[#94A3B8] leading-relaxed">
+                Esta función es 100% opcional y el canal funciona completo sin ella. Para habilitarla en el servidor, define la variable de entorno <code className="text-[#CBD5E1]">GEMINI_API_KEY</code> en tu entorno o panel de secretos.
+              </p>
+            )}
+
+            {aiPlan && (
+              <div className="pt-3 border-t border-[#1E2636] space-y-3">
+                <div className="text-xs text-[#CBD5E1]">
+                  <strong className="text-white block mb-0.5">Propuesta ({aiPlan.model})</strong>
+                  <span>{aiPlan.summary}</span>
+                  {aiPlan.discardedCount > 0 && (
+                    <span className="block mt-1 text-[#F59E0B]">
+                      Se descartaron {aiPlan.discardedCount} bloque(s) por no coincidir con contenidos reales.
+                    </span>
+                  )}
+                </div>
+
+                <ul className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {aiPlan.blocks.map((b, i) => (
+                    <li
+                      key={`${b.date}-${b.startTime}-${i}`}
+                      className="rounded-lg bg-[#0A0D12] border border-[#1E2636] p-2.5 text-xs space-y-0.5"
+                    >
+                      <div className="font-semibold text-white">
+                        {b.date} · {b.startTime} — {b.title}
+                      </div>
+                      <div className="text-[#94A3B8]">
+                        {b.targetType === 'item' && b.mediaId
+                          ? mediaById.get(b.mediaId)?.title || b.mediaId
+                          : 'Lista continua'}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+
+                {aiPlan.blocks.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={aiApplying}
+                    onClick={() => void handleApplyAiPlan()}
+                    className="w-full min-h-[44px] rounded-lg bg-[#10B981] hover:bg-[#059669] disabled:opacity-50 text-[#04130D] font-bold text-sm cursor-pointer"
+                  >
+                    {aiApplying ? 'Aplicando...' : 'Aplicar parrilla propuesta'}
+                  </button>
                 )}
               </div>
-
-              <ul className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                {aiPlan.blocks.map((b, i) => (
-                  <li
-                    key={`${b.date}-${b.startTime}-${i}`}
-                    className="rounded-lg bg-[#0A0D12] border border-[#1E2636] p-2.5 text-xs space-y-0.5"
-                  >
-                    <div className="font-semibold text-white">
-                      {b.date} · {b.startTime} — {b.title}
-                    </div>
-                    <div className="text-[#94A3B8]">
-                      {b.targetType === 'item' && b.mediaId
-                        ? mediaById.get(b.mediaId)?.title || b.mediaId
-                        : 'Lista continua'}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-
-              {aiPlan.blocks.length > 0 && (
-                <button
-                  type="button"
-                  disabled={aiApplying}
-                  onClick={() => void handleApplyAiPlan()}
-                  className="w-full min-h-[44px] rounded-lg bg-[#10B981] hover:bg-[#059669] disabled:opacity-50 text-[#04130D] font-bold text-sm cursor-pointer"
-                >
-                  {aiApplying ? 'Aplicando...' : 'Aplicar parrilla propuesta'}
-                </button>
-              )}
-            </div>
-          )}
-        </section>
+            )}
+          </section>
+        )}
       </div>
 
       {/* Scheduled Blocks List */}

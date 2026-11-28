@@ -5,9 +5,11 @@ import {
   type ChannelProfile,
   type MediaItem,
   type OverlayPosition,
+  type UserRole,
 } from '../../../shared/types.ts';
 
 interface MiCanalSectionProps {
+  role: UserRole;
   channel: ChannelProfile;
   contents: MediaItem[];
   onSaveChannel: (patch: Partial<ChannelProfile>) => Promise<void>;
@@ -20,7 +22,7 @@ const POSITION_OPTIONS: { value: OverlayPosition; label: string }[] = [
   { value: 'bottom-left', label: 'Inferior izquierda' },
 ];
 
-export function MiCanalSection({ channel, contents, onSaveChannel }: MiCanalSectionProps) {
+export function MiCanalSection({ role, channel, contents, onSaveChannel }: MiCanalSectionProps) {
   const [form, setForm] = useState<ChannelProfile>(channel);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -41,7 +43,18 @@ export function MiCanalSection({ channel, contents, onSaveChannel }: MiCanalSect
     setSavedNotice(null);
     setSaving(true);
     try {
-      await onSaveChannel(form);
+      if (role === 'client') {
+        const {
+          audioNormalization: _omitNorm,
+          audioNormalizationEnabled: _omitNormEnabled,
+          ...clientSafePatch
+        } = form;
+        void _omitNorm;
+        void _omitNormEnabled;
+        await onSaveChannel(clientSafePatch);
+      } else {
+        await onSaveChannel(form);
+      }
       setSavedNotice('Configuración del canal y gráficos guardada. Los cambios gráficos aplican en el próximo segmento o reinicio.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo guardar la configuración.');
@@ -227,22 +240,30 @@ export function MiCanalSection({ channel, contents, onSaveChannel }: MiCanalSect
             </span>
           </label>
 
-          <label className="sm:col-span-2 flex items-start gap-3 p-3.5 rounded-lg bg-[#0A0D12] border border-[#1E2636] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={form.audioNormalization}
-              onChange={(e) => setForm({ ...form, audioNormalization: e.target.checked })}
-              className="mt-1 w-4 h-4 accent-[#10B981]"
-            />
-            <span className="text-sm">
-              <strong className="block text-white font-semibold">
-                Normalización automática de audio en FFmpeg (dynaudnorm)
-              </strong>
-              <span className="text-xs text-[#94A3B8]">
-                Nivela automáticamente el volumen de todos los videos MP4 y flujos en tiempo real con bajo consumo de CPU para evitar saltos de volumen.
+          {role === 'owner' && (
+            <label className="sm:col-span-2 flex items-start gap-3 p-3.5 rounded-lg bg-[#0A0D12] border border-[#1E2636] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.audioNormalizationEnabled ?? form.audioNormalization}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    audioNormalization: e.target.checked,
+                    audioNormalizationEnabled: e.target.checked,
+                  })
+                }
+                className="mt-1 w-4 h-4 accent-[#10B981]"
+              />
+              <span className="text-sm">
+                <strong className="block text-white font-semibold">
+                  Normalización automática de audio en FFmpeg (dynaudnorm)
+                </strong>
+                <span className="text-xs text-[#94A3B8]">
+                  Nivela automáticamente el volumen de todos los videos MP4 y flujos en tiempo real con bajo consumo de CPU para evitar saltos de volumen.
+                </span>
               </span>
-            </span>
-          </label>
+            </label>
+          )}
         </div>
       </section>
 

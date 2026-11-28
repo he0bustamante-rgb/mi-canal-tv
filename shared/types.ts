@@ -21,6 +21,18 @@ export interface OverlaySettings {
   tickerText: string;
 }
 
+export type UserRole = 'owner' | 'client';
+
+export interface ClientAccessPublic {
+  configured: boolean;
+  username: string;
+  enabled: boolean;
+  expiresAt: string | null;
+  purgeOnExpire: boolean;
+  expired: boolean;
+  updatedAt: string | null;
+}
+
 export interface ChannelProfile {
   name: string;
   description: string;
@@ -32,7 +44,10 @@ export interface ChannelProfile {
   autoResumeOnBoot: boolean;
   returnToAutoAfterLive: boolean;
   audioNormalization: boolean;
+  audioNormalizationEnabled?: boolean;
   commercialEveryN: number;
+  bumperEnabled?: boolean;
+  bumperEveryN?: number;
   overlay: OverlaySettings;
 }
 
@@ -55,6 +70,7 @@ export interface MediaItem {
   height: number;
   isLiveSource: boolean;
   isCommercial?: boolean;
+  isBumper?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -131,6 +147,8 @@ export interface EngineTelemetry {
 }
 
 export interface EngineStatusResponse {
+  role?: UserRole;
+  username?: string | null;
   status: EngineRunStatus;
   phase: EnginePhase;
   modality: BroadcastModality;
@@ -156,7 +174,11 @@ export interface EngineStatusResponse {
   watchdogRecoveries: number;
   allowFileUploads: boolean;
   aiConfigured: boolean;
+  geminiConfigured?: boolean;
   authMode: 'env' | 'claimed' | 'unclaimed';
+  instanceId?: string;
+  cookieName?: string;
+  recentEvents?: EngineEvent[];
   publicBaseUrl: string;
   isPrivateDevPreview: boolean;
   publicTunnelStatus: 'off' | 'connecting' | 'active' | 'error';
@@ -165,6 +187,7 @@ export interface EngineStatusResponse {
 
 export interface RtmpConfigResponse {
   rtmpPort: number;
+  rtmpApp?: string;
   rtmpServerUrl: string;
   streamKey: string;
   fullPushUrl: string;
@@ -182,16 +205,25 @@ export interface SystemStatsResponse {
     usedPercent: number;
     uploadsBytes: number;
     uploadsCount: number;
+    uploadsDir: string;
     cacheBytes: number;
     hlsBytes: number;
     alertHighUsage: boolean;
+    diskWarning: boolean;
+    quotaMaxBytes: number | null;
+    quotaUsedPercent: number | null;
   };
   memory: {
     totalBytes: number;
     usedBytes: number;
     freeBytes: number;
+    availableBytes: number;
     usedPercent: number;
     processRssBytes: number;
+  };
+  cpu: {
+    loadAvg: [number, number, number];
+    cores: number;
   };
   ffmpeg: {
     running: boolean;

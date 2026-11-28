@@ -77,6 +77,7 @@ export function ContenidosSection({
   const [url, setUrl] = useState('');
   const [title, setTitle] = useState('');
   const [coverUrl, setCoverUrl] = useState('');
+  const [urlIsBumper, setUrlIsBumper] = useState(false);
   const [validating, setValidating] = useState(false);
   const [addingUrl, setAddingUrl] = useState(false);
   const [probeResult, setProbeResult] = useState<MediaValidationResult | null>(null);
@@ -88,6 +89,7 @@ export function ContenidosSection({
   const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
   const [restoreTargetItem, setRestoreTargetItem] = useState<MediaItem | null>(null);
   const [uploadTitle, setUploadTitle] = useState('');
+  const [uploadIsBumper, setUploadIsBumper] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
 
@@ -142,10 +144,13 @@ export function ContenidosSection({
         title: title.trim() || undefined,
         coverUrl: coverUrl.trim() || undefined,
         enabled: true,
+        isCommercial: urlIsBumper,
+        isBumper: urlIsBumper,
       });
       setUrl('');
       setTitle('');
       setCoverUrl('');
+      setUrlIsBumper(false);
       setProbeResult(null);
       setNotice(
         created.sourceType === 'youtube'
@@ -221,11 +226,16 @@ export function ContenidosSection({
     try {
       const created = await engineApi.uploadContentFile(
         file,
-        { title: uploadTitle.trim() || undefined },
+        {
+          title: uploadTitle.trim() || undefined,
+          isCommercial: uploadIsBumper,
+          isBumper: uploadIsBumper,
+        },
         (pct) => setUploadProgress(pct)
       );
       await saveVideoToVault(created.id, file);
       setUploadTitle('');
+      setUploadIsBumper(false);
       setNotice(`Archivo "${created.title}" subido, validado y guardado para recuperación automática.`);
       await onRefresh();
     } catch (err) {
@@ -309,8 +319,8 @@ export function ContenidosSection({
     setError(null);
     setBusyItemId(item.id);
     try {
-      const nextVal = !item.isCommercial;
-      await engineApi.patchContent(item.id, { isCommercial: nextVal });
+      const nextVal = !(item.isBumper ?? item.isCommercial);
+      await engineApi.patchContent(item.id, { isCommercial: nextVal, isBumper: nextVal });
       await onRefresh();
       setNotice(
         nextVal
@@ -569,6 +579,16 @@ export function ContenidosSection({
             </div>
           )}
 
+          <label className="flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={urlIsBumper}
+              onChange={(e) => setUrlIsBumper(e.target.checked)}
+              className="w-4 h-4 accent-[#F59E0B]"
+            />
+            <span>Marcar como <strong className="text-[#FDE68A]">Comercial / Cortina</strong> (rotación automática)</span>
+          </label>
+
           <div className="flex flex-wrap gap-3">
             <button
               type="button"
@@ -619,6 +639,17 @@ export function ContenidosSection({
                   className="w-full min-h-[44px] rounded-lg bg-[#0A0D12] border border-[#263042] px-3.5 text-sm text-white placeholder:text-[#475569]"
                 />
               </div>
+
+              <label className="flex items-center gap-2.5 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={uploading}
+                  checked={uploadIsBumper}
+                  onChange={(e) => setUploadIsBumper(e.target.checked)}
+                  className="w-4 h-4 accent-[#F59E0B]"
+                />
+                <span>Marcar como <strong className="text-[#FDE68A]">Comercial / Cortina</strong></span>
+              </label>
 
               <input
                 ref={fileInputRef}
@@ -688,6 +719,7 @@ export function ContenidosSection({
               <option value={3}>Cada 3 videos</option>
               <option value={4}>Cada 4 videos</option>
               <option value={5}>Cada 5 videos</option>
+              <option value={10}>Cada 10 videos</option>
             </select>
             <span className="text-[11px] font-mono-tabular text-[#FDE68A]">
               {commercialCount} marcada(s)

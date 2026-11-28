@@ -2,6 +2,7 @@ import type {
   AiPlanResponse,
   AiScheduleProposalItem,
   ChannelProfile,
+  ClientAccessPublic,
   EngineEvent,
   EngineStatusResponse,
   MediaItem,
@@ -9,6 +10,7 @@ import type {
   RtmpConfigResponse,
   ScheduleBlock,
   SystemStatsResponse,
+  UserRole,
   YouTubeValidationResult,
 } from '../../../shared/types.ts';
 
@@ -19,6 +21,19 @@ export type AdminAuthCredential =
 export interface AuthModeResponse {
   authMode: 'env' | 'claimed' | 'unclaimed';
   allowFileUploads: boolean;
+  clientEnabled?: boolean;
+  hasClientConfigured?: boolean;
+  instanceId?: string;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  role: UserRole;
+  username: string;
+  authMode: 'env' | 'claimed' | 'unclaimed';
+  clientEnabled?: boolean;
+  instanceId?: string;
+  cookieName?: string;
 }
 
 export class EngineApiError extends Error {
@@ -158,12 +173,45 @@ export class EngineApiClient {
     );
   }
 
-  async loginSession(): Promise<{ ok: boolean; authKind: 'key' | 'firebase' }> {
-    return this.request('/api/admin/session/login', { method: 'POST' }, true);
+  async loginSession(): Promise<{ ok: boolean; role?: UserRole; username?: string; authKind: string }> {
+    return this.request('/api/auth/login', { method: 'POST', body: JSON.stringify({ role: 'owner' }) }, true);
+  }
+
+  async loginOwner(adminKey: string): Promise<{ ok: boolean; role: UserRole; username: string; authKind: string }> {
+    return this.request(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ role: 'owner', adminKey }),
+      },
+      false
+    );
+  }
+
+  async loginClient(
+    username: string,
+    password: string
+  ): Promise<{ ok: boolean; role: UserRole; username: string; authKind: string }> {
+    return this.request(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ role: 'client', username, password }),
+      },
+      false
+    );
+  }
+
+  async getMe(): Promise<AuthMeResponse | null> {
+    try {
+      return await this.request<AuthMeResponse>('/api/auth/me', { method: 'GET' }, false);
+    } catch {
+      return null;
+    }
   }
 
   async logoutSession(): Promise<{ ok: boolean }> {
-    return this.request('/api/admin/session/logout', { method: 'POST' }, false);
+    return this.request('/api/auth/logout', { method: 'POST' }, false);
   }
 
   async checkSession(): Promise<EngineStatusResponse | null> {
@@ -193,6 +241,16 @@ export class EngineApiClient {
     });
   }
 
+  async updateTicker(input: {
+    tickerEnabled?: boolean;
+    tickerText?: string;
+  }): Promise<{ ok: boolean; tickerEnabled: boolean; tickerText: string; hotReloaded: boolean }> {
+    return this.request('/api/admin/ticker', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  }
+
   async getContents(): Promise<MediaItem[]> {
     return this.request<MediaItem[]>('/api/admin/contents');
   }
@@ -209,6 +267,8 @@ export class EngineApiClient {
     title?: string;
     coverUrl?: string;
     enabled?: boolean;
+    isCommercial?: boolean;
+    isBumper?: boolean;
   }): Promise<MediaItem> {
     return this.request<MediaItem>('/api/admin/contents', {
       method: 'POST',
@@ -321,7 +381,13 @@ export class EngineApiClient {
 
   async uploadContentFile(
     file: File,
-    meta: { title?: string; coverUrl?: string; restoreMediaId?: string },
+    meta: {
+      title?: string;
+      coverUrl?: string;
+      isBumper?: boolean;
+      isCommercial?: boolean;
+      restoreMediaId?: string;
+    },
     onProgress?: (percent: number) => void
   ): Promise<MediaItem> {
     if (file.size <= 0) {
@@ -337,6 +403,10 @@ export class EngineApiClient {
           totalSize: file.size,
           title: meta.title || '',
           coverUrl: meta.coverUrl || '',
+          ...(meta.isBumper !== undefined ? { isBumper: meta.isBumper, isCommercial: meta.isBumper } : {}),
+          ...(meta.isCommercial !== undefined && meta.isBumper === undefined
+            ? { isCommercial: meta.isCommercial, isBumper: meta.isCommercial }
+            : {}),
           ...(meta.restoreMediaId ? { restoreMediaId: meta.restoreMediaId } : {}),
         }),
       }
@@ -394,7 +464,7 @@ export class EngineApiClient {
 
   async patchContent(
     id: string,
-    patch: Partial<Pick<MediaItem, 'title' | 'coverUrl' | 'enabled' | 'isCommercial'>>
+    patch: Partial<Pick<MediaItem, 'title' | 'coverUrl' | 'enabled' | 'isCommercial' | 'isBumper'>>
   ): Promise<MediaItem> {
     return this.request<MediaItem>(`/api/admin/contents/${encodeURIComponent(id)}`, {
       method: 'PATCH',
@@ -544,6 +614,60 @@ export class EngineApiClient {
     return this.request('/api/admin/deploy/installer', {
       method: 'POST',
       body: JSON.stringify(input),
+    });
+  }
+
+  // Owner-only Client Access, Sessions & Backup APIs
+  async getClientAccess(): Promise<{
+    clientAccess: ClientAccessPublic | null;
+    clientSessionVersion: number;
+    ownerSessionVersion: number;
+  }> {
+    return this.request('/api/admin/client-access');
+  }
+
+  async saveClientAccess(input: {
+    username: string;
+    password?: string;
+    expiresAt?: string | null;
+    purgeOnExpire?: boolean;
+  }): Promise<{ ok: boolean; clientAccess: ClientAccessPublic }> {
+    return this.request('/api/admin/client-access', {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    });
+  }
+
+  async toggleClientAccess(
+    enabled?: boolean
+  ): Promise<{ ok: boolean; clientAccess: ClientAccessPublic; broadcastStopped: boolean }> {
+    return this.request('/api/admin/client-access/toggle', {
+      method: 'POST',
+      body: JSON.stringify(enabled !== undefined ? { enabled } : {}),
+    });
+  }
+
+  async purgeClientAccess(): Promise<{ ok: boolean; purged: boolean; clientAccess: null }> {
+    return this.request('/api/admin/client-access/purge', {
+      method: 'POST',
+    });
+  }
+
+  async revokeSessions(scope: 'all' | 'client' | 'owner' = 'all'): Promise<{
+    ok: boolean;
+    scope: string;
+    ownerSessionVersion: number;
+    clientSessionVersion: number;
+  }> {
+    return this.request('/api/admin/sessions/revoke-all', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    });
+  }
+
+  async downloadBackup(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/admin/backup', {
+      method: 'GET',
     });
   }
 }

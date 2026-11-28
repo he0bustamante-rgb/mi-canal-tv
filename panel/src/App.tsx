@@ -3,6 +3,7 @@ import {
   CalendarClock,
   Film,
   Home,
+  LogOut,
   Menu,
   Radio,
   Settings,
@@ -20,6 +21,7 @@ import type {
   RtmpConfigResponse,
   ScheduleBlock,
   SystemStatsResponse,
+  UserRole,
 } from '../../shared/types.ts';
 import { AuthGate } from './components/AuthGate.tsx';
 import { SystemHealthBar } from './components/SystemHealthBar.tsx';
@@ -77,14 +79,19 @@ function loadSavedSection(): PanelSection {
 
 export default function App() {
   const [authMode, setAuthMode] = useState<'env' | 'claimed' | 'unclaimed'>('claimed');
+  const [clientEnabled, setClientEnabled] = useState(false);
   const [authChecked, setAuthChecked] = useState(false);
   const [autoLoginBusy, setAutoLoginBusy] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [role, setRole] = useState<UserRole>('owner');
+  const [authUsername, setAuthUsername] = useState<string>('propietario');
   const [authError, setAuthError] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const manualSignOutRef = useRef(false);
   const authenticatedRef = useRef(false);
   authenticatedRef.current = authenticated;
+  const roleRef = useRef<UserRole>('owner');
+  roleRef.current = role;
   const firebaseUserRef = useRef<User | null>(null);
   firebaseUserRef.current = firebaseUser;
   const consecutive401Ref = useRef(0);
@@ -130,6 +137,8 @@ export default function App() {
         manualSignOutRef.current = false;
         consecutive401Ref.current = 0;
         setStatus(st);
+        setRole(st.role || 'owner');
+        setAuthUsername(st.username || user.email || 'propietario');
         setAuthError(null);
         setAuthenticated(true);
         return true;
@@ -174,17 +183,19 @@ export default function App() {
         const res = await engineApi.getAuthMode();
         if (!active) return;
         setAuthMode(res.authMode);
+        setClientEnabled(Boolean(res.clientEnabled));
       } catch {
         // ignore transient boot error
       }
 
       if (!active) return;
       if (!manualSignOutRef.current && !authenticatedRef.current) {
-        const existingSessionStatus = await engineApi.checkSession();
+        const me = await engineApi.getMe();
         if (!active) return;
-        if (existingSessionStatus) {
+        if (me?.authenticated) {
           consecutive401Ref.current = 0;
-          setStatus(existingSessionStatus);
+          setRole(me.role || 'owner');
+          setAuthUsername(me.username || 'propietario');
           setAuthError(null);
           setAuthenticated(true);
         }
@@ -248,6 +259,8 @@ export default function App() {
       ]);
       consecutive401Ref.current = 0;
       setStatus(st);
+      if (st.role) setRole(st.role);
+      if (st.username) setAuthUsername(st.username);
       setContents(cnt);
       setSchedule(sch);
       setRtmp(rtmpCfg);
@@ -269,6 +282,7 @@ export default function App() {
 
   const runAutoRecovery = useCallback(
     async (isCancelled?: () => boolean) => {
+      if (roleRef.current !== 'owner') return;
       if (recoveryInFlightRef.current) return;
       recoveryInFlightRef.current = true;
       const cancelled = () => Boolean(isCancelled?.());
@@ -435,6 +449,10 @@ export default function App() {
 
     void bootstrapAndHydrate();
     const fetchSystemStats = () => {
+      if (roleRef.current !== 'owner') {
+        setSystemStats(null);
+        return;
+      }
       void engineApi
         .getSystemStats()
         .then((stats) => {
@@ -471,11 +489,18 @@ export default function App() {
       window.removeEventListener('online', handleResumeNetwork);
       document.removeEventListener('visibilitychange', handleResumeNetwork);
     };
-  }, [authenticated, fetchAllData, fetchStatusOnly, runAutoRecovery]);
+  }, [authenticated, role, fetchAllData, fetchStatusOnly, runAutoRecovery]);
 
-  // Continuous automatic backup to IndexedDB + Cloud Firestore whenever library, schedule, or channel changes
+  // Ensure client role never stays on owner-only configuracion section
   useEffect(() => {
-    if (!authenticated || !hydrationReady || !status?.channel) return;
+    if (role === 'client' && section === 'configuracion') {
+      setSection('inicio');
+    }
+  }, [role, section]);
+
+  // Continuous automatic backup to IndexedDB + Cloud Firestore (Owner only)
+  useEffect(() => {
+    if (!authenticated || role !== 'owner' || !hydrationReady || !status?.channel) return;
 
     const fingerprint = JSON.stringify({
       channel: status.channel,
@@ -551,6 +576,36 @@ export default function App() {
     await fetchAllData();
   };
 
+  const handleUpdateTicker = async (input: { tickerEnabled?: boolean; tickerText?: string }) => {
+    await engineApi.updateTicker(input);
+    await fetchAllData();
+  };
+
+  const handleSignOutPanel = () => {
+    manualSignOutRef.current = true;
+    consecutive401Ref.current = 0;
+    void engineApi.logoutSession().catch(() => {});
+    engineApi.setCredential(null);
+    if (role === 'owner') {
+      void signOutFirebase();
+    }
+    setAuthenticated(false);
+    setStatus(null);
+    setSystemStats(null);
+    void engineApi
+      .getAuthMode()
+      .then((m) => {
+        setAuthMode(m.authMode);
+        setClientEnabled(Boolean(m.clientEnabled));
+      })
+      .catch(() => {});
+  };
+
+  const visibleNavItems =
+    role === 'owner'
+      ? NAV_ITEMS
+      : NAV_ITEMS.filter((item) => item.id !== 'configuracion');
+
   if (!authChecked || autoLoginBusy) {
     return (
       <div className="min-h-screen bg-[#0A0D12] flex items-center justify-center text-sm text-[#94A3B8]">
@@ -563,11 +618,17 @@ export default function App() {
     return (
       <AuthGate
         authMode={authMode}
+        clientEnabled={clientEnabled}
         initialError={authError}
         onFirebaseUser={authenticateWithFirebaseUser}
-        onAuthenticated={() => {
+        onAuthenticated={(info) => {
           manualSignOutRef.current = false;
           setAuthError(null);
+          setRole(info.role);
+          setAuthUsername(info.username || (info.role === 'owner' ? 'propietario' : 'cliente'));
+          if (info.role === 'client' && section === 'configuracion') {
+            setSection('inicio');
+          }
           setAuthenticated(true);
         }}
       />
@@ -648,7 +709,7 @@ export default function App() {
             </div>
 
             <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = section === item.id;
                 return (
@@ -668,6 +729,20 @@ export default function App() {
                 );
               })}
             </nav>
+
+            <div className="p-3 border-t border-[#1E2636] space-y-2">
+              <div className="px-2 text-[11px] text-[#94A3B8] truncate">
+                {role === 'owner' ? 'Propietario' : `Cliente · ${authUsername}`}
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOutPanel}
+                className="w-full min-h-[40px] px-3 rounded-lg bg-[#1A2232] hover:bg-[#3A1923] border border-[#2B374D] text-xs font-semibold text-[#FDA4AF] inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Cerrar sesión
+              </button>
+            </div>
           </aside>
         </div>
       )}
@@ -680,12 +755,14 @@ export default function App() {
           </div>
           <div className="min-w-0">
             <h1 className="text-base font-extrabold text-white truncate">MI CANAL TV</h1>
-            <p className="text-[11px] text-[#64748B] truncate">Control de emisión</p>
+            <p className="text-[11px] text-[#64748B] truncate">
+              {role === 'owner' ? 'Control de emisión' : `Cliente · ${authUsername}`}
+            </p>
           </div>
         </div>
 
         <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
             return (
@@ -706,7 +783,7 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-[#1E2636] text-xs space-y-1">
+        <div className="p-4 border-t border-[#1E2636] text-xs space-y-2">
           <div className="flex items-center justify-between">
             <span className="text-[#64748B]">Motor</span>
             <span
@@ -725,12 +802,20 @@ export default function App() {
             <span className="text-[#64748B]">Hora canal</span>
             <span className="text-[#CBD5E1]">{status.channelLocalTime}</span>
           </div>
+          <button
+            type="button"
+            onClick={handleSignOutPanel}
+            className="w-full min-h-[38px] mt-1 px-3 rounded-lg bg-[#1A2232] hover:bg-[#3A1923] border border-[#2B374D] text-xs font-semibold text-[#FDA4AF] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Cerrar sesión
+          </button>
         </div>
       </aside>
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-5">
-        <SystemHealthBar stats={systemStats} />
+        {role === 'owner' && <SystemHealthBar stats={systemStats} />}
 
         {restoreBanner && (
           <div className="rounded-lg bg-[#38BDF8]/10 border border-[#38BDF8]/35 px-4 py-3 text-sm text-[#BAE6FD]">
@@ -762,7 +847,7 @@ export default function App() {
             onStartLive={() => runAction('start-live', async () => { await engineApi.startLive(); })}
             onStop={() => runAction('stop', async () => { await engineApi.stopEngine(); })}
             onNext={() => runAction('next', async () => { await engineApi.nextContent(); })}
-            onSaveChannel={handleSaveChannel}
+            onUpdateTicker={handleUpdateTicker}
             onYouTubeEnded={(mediaId) => {
               void engineApi
                 .reportItemEnded(mediaId)
@@ -782,6 +867,7 @@ export default function App() {
           <MiCanalSection
             channel={status.channel}
             contents={contents}
+            role={role}
             onSaveChannel={handleSaveChannel}
           />
         )}
@@ -793,7 +879,11 @@ export default function App() {
             allowFileUploads={status.allowFileUploads}
             commercialEveryN={status.channel.commercialEveryN}
             onUpdateCommercialEveryN={(everyN) =>
-              handleSaveChannel({ commercialEveryN: everyN })
+              handleSaveChannel({
+                commercialEveryN: everyN,
+                bumperEnabled: everyN > 0,
+                bumperEveryN: everyN,
+              })
             }
             onRefresh={fetchAllData}
             onPlayNow={(id) =>
@@ -812,6 +902,7 @@ export default function App() {
             channelLocalDate={status.channelLocalDate}
             timezone={status.channel.timezone}
             aiConfigured={status.aiConfigured}
+            role={role}
             onRefresh={fetchAllData}
           />
         )}
@@ -838,7 +929,7 @@ export default function App() {
           />
         )}
 
-        {section === 'configuracion' && (
+        {section === 'configuracion' && role === 'owner' && (
           <ConfiguracionSection
             status={status}
             channel={status.channel}
@@ -847,6 +938,7 @@ export default function App() {
             firebaseUser={firebaseUser}
             engineBaseUrl={engineApi.getBaseUrl()}
             onSaveChannel={handleSaveChannel}
+            onRefreshAll={fetchAllData}
             onConnectRemoteEngine={async (url, key) => {
               const prevUrl = engineApi.getBaseUrl();
               engineApi.setBaseUrl(url);
@@ -860,15 +952,7 @@ export default function App() {
                 throw err;
               }
             }}
-            onSignOutPanel={() => {
-              manualSignOutRef.current = true;
-              consecutive401Ref.current = 0;
-              void engineApi.logoutSession().catch(() => {});
-              engineApi.setCredential(null);
-              void signOutFirebase();
-              setAuthenticated(false);
-              setStatus(null);
-            }}
+            onSignOutPanel={handleSignOutPanel}
           />
         )}
       </main>

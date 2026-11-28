@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   CalendarClock,
   Check,
@@ -40,6 +40,18 @@ export function ProgramacionSection({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!mediaId && contents.length > 0) {
+      setMediaId(contents[0].id);
+    }
+  }, [contents, mediaId]);
+
+  useEffect(() => {
+    if (!date && channelLocalDate) {
+      setDate(channelLocalDate);
+    }
+  }, [channelLocalDate, date]);
 
   // Optional Gemini AI Planner
   const [aiPrompt, setAiPrompt] = useState('');

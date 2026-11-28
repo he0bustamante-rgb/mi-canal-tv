@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ADMIN_SESSION_COOKIE_NAME,
+  buildSessionCookieHeader,
+  createAdminSessionToken,
   ensurePathInsideDir,
   hashAdminPassword,
   isBlockedIpAddress,
   isForbiddenVideoPlatformHost,
+  parseCookieHeader,
   sanitizeFfmpegDrawtext,
   sanitizeM3uText,
   timingSafeSecretEquals,
   validateExternalMediaUrl,
   verifyAdminPassword,
+  verifyAdminSessionToken,
 } from '../engine/src/security.ts';
 
 describe('Seguridad del motor MI CANAL TV', () => {
@@ -77,5 +82,30 @@ describe('Seguridad del motor MI CANAL TV', () => {
     expect(ensurePathInsideDir('/tmp/uploads', '/tmp/uploads/video.mp4')).toBe(
       '/tmp/uploads/video.mp4'
     );
+  });
+
+  it('firma, valida y protege sesiones persistentes HttpOnly contra alteración o expiración', () => {
+    const secret = 'clave-secreta-canal-24-7';
+    const token = createAdminSessionToken(secret, { ttlSec: 3600, nowSec: 1_700_000_000 });
+
+    expect(verifyAdminSessionToken(token, secret, { nowSec: 1_700_000_500 })).toBe(true);
+    expect(verifyAdminSessionToken(token, 'otro-secreto', { nowSec: 1_700_000_500 })).toBe(false);
+    expect(verifyAdminSessionToken(`${token}x`, secret, { nowSec: 1_700_000_500 })).toBe(false);
+    expect(verifyAdminSessionToken(token, secret, { nowSec: 1_700_004_000 })).toBe(false);
+
+    const httpsCookie = buildSessionCookieHeader(token, true);
+    expect(httpsCookie).toContain(`${ADMIN_SESSION_COOKIE_NAME}=`);
+    expect(httpsCookie).toContain('HttpOnly');
+    expect(httpsCookie).toContain('SameSite=None');
+    expect(httpsCookie).toContain('Secure');
+    expect(httpsCookie).toContain('Partitioned');
+
+    const httpCookie = buildSessionCookieHeader(token, false);
+    expect(httpCookie).toContain('HttpOnly');
+    expect(httpCookie).toContain('SameSite=Lax');
+    expect(httpCookie).not.toContain('Secure');
+
+    const parsed = parseCookieHeader(`foo=bar; ${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`);
+    expect(parsed[ADMIN_SESSION_COOKIE_NAME]).toBe(token);
   });
 });

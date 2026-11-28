@@ -60,6 +60,21 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'configuracion', label: 'CONFIGURACIÓN', icon: Settings },
 ];
 
+const VALID_SECTIONS = new Set<PanelSection>(NAV_ITEMS.map((item) => item.id));
+const SECTION_STORAGE_KEY = 'micanaltv_active_section';
+
+function loadSavedSection(): PanelSection {
+  try {
+    const saved = window.localStorage.getItem(SECTION_STORAGE_KEY);
+    if (saved && VALID_SECTIONS.has(saved as PanelSection)) {
+      return saved as PanelSection;
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return 'inicio';
+}
+
 export default function App() {
   const [authMode, setAuthMode] = useState<'env' | 'claimed' | 'unclaimed'>('claimed');
   const [authChecked, setAuthChecked] = useState(false);
@@ -70,8 +85,11 @@ export default function App() {
   const manualSignOutRef = useRef(false);
   const authenticatedRef = useRef(false);
   authenticatedRef.current = authenticated;
+  const firebaseUserRef = useRef<User | null>(null);
+  firebaseUserRef.current = firebaseUser;
+  const consecutive401Ref = useRef(0);
 
-  const [section, setSection] = useState<PanelSection>('inicio');
+  const [section, setSection] = useState<PanelSection>(loadSavedSection);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const [status, setStatus] = useState<EngineStatusResponse | null>(null);
@@ -102,13 +120,15 @@ export default function App() {
     const task = (async () => {
       setAutoLoginBusy(true);
       try {
-        await user.getIdToken(true);
+        await user.getIdToken(false);
         engineApi.setCredential({
           kind: 'firebase',
           getToken: (forceRefresh) => user.getIdToken(Boolean(forceRefresh)),
         });
+        await engineApi.loginSession().catch(() => {});
         const st = await engineApi.getStatus();
         manualSignOutRef.current = false;
+        consecutive401Ref.current = 0;
         setStatus(st);
         setAuthError(null);
         setAuthenticated(true);
@@ -116,7 +136,7 @@ export default function App() {
       } catch (err) {
         if (!authenticatedRef.current) {
           engineApi.setCredential(null);
-          if (err instanceof EngineApiError) {
+          if (err instanceof EngineApiError && err.status === 401) {
             setAuthError(err.message);
           }
         }
@@ -134,8 +154,14 @@ export default function App() {
     void testFirebaseConnection();
     const unsub = subscribeFirebaseAuth((user) => {
       setFirebaseUser(user);
-      if (user && !authenticatedRef.current && !manualSignOutRef.current) {
-        void authenticateWithFirebaseUser(user);
+      if (user && !manualSignOutRef.current) {
+        engineApi.setCredential({
+          kind: 'firebase',
+          getToken: (forceRefresh) => user.getIdToken(Boolean(forceRefresh)),
+        });
+        if (!authenticatedRef.current) {
+          void authenticateWithFirebaseUser(user);
+        }
       }
     });
     return unsub;
@@ -143,20 +169,72 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    engineApi
-      .getAuthMode()
-      .then((res) => {
+    const bootstrapAuth = async () => {
+      try {
+        const res = await engineApi.getAuthMode();
         if (!active) return;
         setAuthMode(res.authMode);
-        setAuthChecked(true);
-      })
-      .catch(() => {
+      } catch {
+        // ignore transient boot error
+      }
+
+      if (!active) return;
+      if (!manualSignOutRef.current && !authenticatedRef.current) {
+        const existingSessionStatus = await engineApi.checkSession();
         if (!active) return;
+        if (existingSessionStatus) {
+          consecutive401Ref.current = 0;
+          setStatus(existingSessionStatus);
+          setAuthError(null);
+          setAuthenticated(true);
+        }
+      }
+      if (active) {
         setAuthChecked(true);
-      });
+      }
+    };
+    void bootstrapAuth();
     return () => {
       active = false;
     };
+  }, []);
+
+  const handleUnauthorizedError = useCallback(async (err: EngineApiError) => {
+    // If the device is offline or switching networks (mobile data <-> WiFi), never drop the session
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+
+    // Try silent re-auth with Firebase user if signed in before kicking back to AuthGate
+    const fbUser = firebaseUserRef.current;
+    if (fbUser && !manualSignOutRef.current) {
+      try {
+        await fbUser.getIdToken(true);
+        engineApi.setCredential({
+          kind: 'firebase',
+          getToken: (forceRefresh) => fbUser.getIdToken(Boolean(forceRefresh)),
+        });
+        await engineApi.loginSession();
+        const st = await engineApi.getStatus();
+        consecutive401Ref.current = 0;
+        setStatus(st);
+        setGlobalError(null);
+        return;
+      } catch {
+        // fall through to consecutive counter
+      }
+    }
+
+    consecutive401Ref.current += 1;
+    // Require 2 consecutive verified 401 responses so a single network-switch glitch never logs out the user
+    if (consecutive401Ref.current < 2) {
+      return;
+    }
+
+    engineApi.setCredential(null);
+    setAuthenticated(false);
+    if (err.authMode) setAuthMode(err.authMode);
+    setAuthError(err.message);
   }, []);
 
   const fetchAllData = useCallback(async () => {
@@ -168,6 +246,7 @@ export default function App() {
         engineApi.getRtmpConfig(),
         engineApi.getEvents(),
       ]);
+      consecutive401Ref.current = 0;
       setStatus(st);
       setContents(cnt);
       setSchedule(sch);
@@ -176,17 +255,17 @@ export default function App() {
       setGlobalError(null);
     } catch (err) {
       if (err instanceof EngineApiError && err.status === 401) {
-        engineApi.setCredential(null);
-        setAuthenticated(false);
-        if (err.authMode) setAuthMode(err.authMode);
-        setAuthError(err.message);
+        await handleUnauthorizedError(err);
+      } else if (err instanceof EngineApiError && err.status === 0) {
+        // Transient network hiccup (e.g., switching mobile data <-> WiFi): keep panel state intact
+        setGlobalError('Reconectando con el servidor tras cambio de red...');
       } else {
         setGlobalError(
           err instanceof Error ? err.message : 'Error al sincronizar estado con el motor.'
         );
       }
     }
-  }, []);
+  }, [handleUnauthorizedError]);
 
   const runAutoRecovery = useCallback(
     async (isCancelled?: () => boolean) => {
@@ -310,6 +389,7 @@ export default function App() {
   const fetchStatusOnly = useCallback(async () => {
     try {
       const st = await engineApi.getStatus();
+      consecutive401Ref.current = 0;
       setStatus(st);
       setGlobalError(null);
 
@@ -324,13 +404,11 @@ export default function App() {
       }
     } catch (err) {
       if (err instanceof EngineApiError && err.status === 401) {
-        engineApi.setCredential(null);
-        setAuthenticated(false);
-        if (err.authMode) setAuthMode(err.authMode);
-        setAuthError(err.message);
+        await handleUnauthorizedError(err);
       }
+      // Ignore transient network errors (status === 0) while switching WiFi/mobile data or waking up
     }
-  }, [runAutoRecovery]);
+  }, [runAutoRecovery, handleUnauthorizedError]);
 
   useEffect(() => {
     if (!authenticated) {
@@ -367,13 +445,31 @@ export default function App() {
     fetchSystemStats();
 
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       void fetchStatusOnly();
     }, 2000);
-    const statsTimer = window.setInterval(fetchSystemStats, 10000);
+    const statsTimer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      fetchSystemStats();
+    }, 10000);
+
+    const handleResumeNetwork = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'visible') {
+        void fetchStatusOnly();
+        fetchSystemStats();
+      }
+    };
+
+    window.addEventListener('online', handleResumeNetwork);
+    document.addEventListener('visibilitychange', handleResumeNetwork);
+
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       window.clearInterval(statsTimer);
+      window.removeEventListener('online', handleResumeNetwork);
+      document.removeEventListener('visibilitychange', handleResumeNetwork);
     };
   }, [authenticated, fetchAllData, fetchStatusOnly, runAutoRecovery]);
 
@@ -439,6 +535,11 @@ export default function App() {
 
   const handleSelectSection = (next: PanelSection) => {
     setSection(next);
+    try {
+      window.localStorage.setItem(SECTION_STORAGE_KEY, next);
+    } catch {
+      // ignore storage restrictions
+    }
     setDrawerOpen(false);
     if (next === 'transmision' || next === 'en-vivo') {
       void fetchAllData();
@@ -751,6 +852,7 @@ export default function App() {
               engineApi.setBaseUrl(url);
               engineApi.setCredential({ kind: 'key', value: key });
               try {
+                await engineApi.loginSession().catch(() => {});
                 await engineApi.getStatus();
                 await fetchAllData();
               } catch (err) {
@@ -760,6 +862,8 @@ export default function App() {
             }}
             onSignOutPanel={() => {
               manualSignOutRef.current = true;
+              consecutive401Ref.current = 0;
+              void engineApi.logoutSession().catch(() => {});
               engineApi.setCredential(null);
               void signOutFirebase();
               setAuthenticated(false);

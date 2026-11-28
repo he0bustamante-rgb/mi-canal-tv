@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { ChannelProfile, EngineStatusResponse } from '../../../shared/types.ts';
 import { HlsPreviewPlayer } from '../components/HlsPreviewPlayer.tsx';
+import { copyToClipboard } from '../lib/clipboard.ts';
 
 interface InicioSectionProps {
   status: EngineStatusResponse;
@@ -61,6 +62,8 @@ export function InicioSection({
   const [tickerSaving, setTickerSaving] = useState(false);
   const [tickerNotice, setTickerNotice] = useState<string | null>(null);
 
+  const [tickerError, setTickerError] = useState<string | null>(null);
+
   useEffect(() => {
     setTickerDraft(status.channel.overlay.tickerText || '');
   }, [status.channel.overlay.tickerText]);
@@ -69,11 +72,12 @@ export function InicioSection({
     const nextEnabled = !status.channel.overlay.tickerEnabled;
     const textToUse = tickerDraft.trim();
     if (nextEnabled && !textToUse) {
-      setTickerNotice('Escribe un mensaje antes de activar el cintillo en pantalla.');
+      setTickerError('Escribe un mensaje antes de activar el cintillo en pantalla.');
       return;
     }
     setTickerSaving(true);
     setTickerNotice(null);
+    setTickerError(null);
     try {
       await onSaveChannel({
         overlay: {
@@ -88,6 +92,10 @@ export function InicioSection({
           : 'Cintillo desactivado de la señal.'
       );
       window.setTimeout(() => setTickerNotice(null), 3500);
+    } catch (err) {
+      setTickerError(
+        err instanceof Error ? err.message : 'No se pudo actualizar el cintillo.'
+      );
     } finally {
       setTickerSaving(false);
     }
@@ -96,6 +104,7 @@ export function InicioSection({
   const handleUpdateTickerText = async () => {
     setTickerSaving(true);
     setTickerNotice(null);
+    setTickerError(null);
     try {
       await onSaveChannel({
         overlay: {
@@ -105,18 +114,20 @@ export function InicioSection({
       });
       setTickerNotice('Texto del cintillo actualizado y aplicado en vivo.');
       window.setTimeout(() => setTickerNotice(null), 3500);
+    } catch (err) {
+      setTickerError(
+        err instanceof Error ? err.message : 'No se pudo guardar el texto del cintillo.'
+      );
     } finally {
       setTickerSaving(false);
     }
   };
 
   const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      // ignore clipboard restrictions
     }
   };
 
@@ -366,7 +377,7 @@ export function InicioSection({
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
                       )}
-                      Copiar
+                      {copiedKey === 'm3u8' ? 'Copiado' : 'Copiar'}
                     </button>
                   </div>
                 </div>
@@ -387,7 +398,7 @@ export function InicioSection({
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
                       )}
-                      Copiar
+                      {copiedKey === 'm3u' ? 'Copiado' : 'Copiar'}
                     </button>
                   </div>
                 </div>
@@ -464,6 +475,12 @@ export function InicioSection({
             </button>
           </div>
         </div>
+
+        {tickerError && (
+          <p role="alert" className="text-xs text-[#FDA4AF] font-medium">
+            {tickerError}
+          </p>
+        )}
 
         {tickerNotice && (
           <p className="text-xs text-[#6EE7B7] font-medium">{tickerNotice}</p>

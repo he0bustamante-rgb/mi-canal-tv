@@ -9,6 +9,8 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type { EngineEvent, EngineStatusResponse } from '../../../shared/types.ts';
+import { engineApi } from '../lib/api.ts';
+import { copyToClipboard } from '../lib/clipboard.ts';
 
 interface TransmisionSectionProps {
   status: EngineStatusResponse;
@@ -22,15 +24,52 @@ export function TransmisionSection({
   onRefreshEvents,
 }: TransmisionSectionProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [downloadingM3u, setDownloadingM3u] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const copyValue = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 2000);
+    }
+  };
+
+  const handleDownloadM3u = async () => {
+    if (!status.m3uUrl || downloadingM3u) return;
+    setDownloadingM3u(true);
+    try {
+      const base = engineApi.getBaseUrl();
+      const sameOriginUrl = base ? `${base}/canal.m3u` : '/canal.m3u';
+      let text = '';
+      try {
+        const resp = await fetch(sameOriginUrl, { credentials: 'include' });
+        if (resp.ok) {
+          text = await resp.text();
+        }
+      } catch {
+        // fallback to public m3uUrl
+      }
+      if (!text) {
+        const resp = await fetch(status.m3uUrl);
+        if (resp.ok) {
+          text = await resp.text();
+        }
+      }
+      if (!text) return;
+      const blob = new Blob([text], { type: 'audio/x-mpegurl;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = 'mi-canal-tv.m3u';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
     } catch {
-      // ignore
+      // ignore download cancellation
+    } finally {
+      setDownloadingM3u(false);
     }
   };
 
@@ -146,7 +185,7 @@ export function TransmisionSection({
                   ) : (
                     <Copy className="w-4 h-4" />
                   )}
-                  Copiar M3U8
+                  {copiedKey === 'm3u8' ? 'Copiado' : 'Copiar M3U8'}
                 </button>
               </div>
             </div>
@@ -170,16 +209,17 @@ export function TransmisionSection({
                     ) : (
                       <Copy className="w-4 h-4" />
                     )}
-                    Copiar M3U
+                    {copiedKey === 'm3u' ? 'Copiado' : 'Copiar M3U'}
                   </button>
-                  <a
-                    href={`${status.m3uUrl}?download=1`}
-                    download="mi-canal-tv.m3u"
-                    className="flex-1 sm:flex-none min-h-[44px] px-4 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] text-xs font-bold text-white inline-flex items-center justify-center gap-1.5"
+                  <button
+                    type="button"
+                    disabled={downloadingM3u}
+                    onClick={() => void handleDownloadM3u()}
+                    className="flex-1 sm:flex-none min-h-[44px] px-4 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Download className="w-4 h-4" />
-                    Descargar .m3u
-                  </a>
+                    {downloadingM3u ? 'Descargando...' : 'Descargar .m3u'}
+                  </button>
                 </div>
               </div>
             </div>
@@ -215,7 +255,7 @@ export function TransmisionSection({
               ) : (
                 <Copy className="w-4 h-4" />
               )}
-              Copiar EPG XMLTV
+              {copiedKey === 'epg' ? 'Copiado' : 'Copiar EPG XMLTV'}
             </button>
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, Layers, Save, Tv } from 'lucide-react';
 import {
   COMMON_TIMEZONES,
@@ -25,9 +25,14 @@ export function MiCanalSection({ channel, contents, onSaveChannel }: MiCanalSect
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const lastChannelJsonRef = useRef<string>(JSON.stringify(channel));
 
   useEffect(() => {
-    setForm(channel);
+    const nextJson = JSON.stringify(channel);
+    if (nextJson !== lastChannelJsonRef.current) {
+      lastChannelJsonRef.current = nextJson;
+      setForm(channel);
+    }
   }, [channel]);
 
   const handleSubmit = async (e: FormEvent) => {

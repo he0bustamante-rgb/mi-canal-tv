@@ -52,6 +52,7 @@ export function AuthGate({
         await engineApi.bootstrapAdminKey(trimmed);
       }
       engineApi.setCredential({ kind: 'key', value: trimmed });
+      await engineApi.loginSession();
       await engineApi.getStatus();
       onAuthenticated();
     } catch (err) {
@@ -78,11 +79,12 @@ export function AuthGate({
           setError('Tu cuenta de Google no está autorizada para administrar este canal.');
         }
       } else {
-        await user.getIdToken(true);
+        await user.getIdToken(false);
         engineApi.setCredential({
           kind: 'firebase',
           getToken: (forceRefresh) => user.getIdToken(Boolean(forceRefresh)),
         });
+        await engineApi.loginSession().catch(() => {});
         await engineApi.getStatus();
         onAuthenticated();
       }

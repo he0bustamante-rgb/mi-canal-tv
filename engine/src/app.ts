@@ -20,11 +20,17 @@ import { buildChannelM3u, buildXmltvEpg } from './m3uAndEpg.ts';
 import { probeMediaWithFfprobe } from './mediaProbe.ts';
 import { PublicIptvTunnel } from './publicTunnel.ts';
 import {
+  ADMIN_SESSION_COOKIE_NAME,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  createAdminSessionToken,
   ensurePathInsideDir,
   hashAdminPassword,
+  parseCookieHeader,
   timingSafeSecretEquals,
   validateExternalMediaUrl,
   verifyAdminPassword,
+  verifyAdminSessionToken,
   verifyFirebaseIdToken,
   type CertProvider,
   type DnsResolver,
@@ -265,9 +271,13 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
       const origin = req.headers.origin;
       if (origin && origin === panelOrigin) {
         res.setHeader('Access-Control-Allow-Origin', panelOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Key');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Admin-Key, X-Requested-With'
+        );
       }
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -321,8 +331,53 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     return (store.getState().runtimeGeminiKey || '').trim();
   };
 
-  // Strict Admin Auth Middleware (constant-time secret OR scrypt claimed password OR optional verified Firebase JWT)
-  const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  const isHttpsRequest = (req: Request): boolean => {
+    if (req.secure) return true;
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return forwardedProto === 'https';
+  };
+
+  const getSessionSecretMaterial = (): string => {
+    const explicitSessionSecret = (process.env.SESSION_SECRET || '').trim();
+    const envKey = getEnvAdminKey();
+    const claimedHash = store.getState().claimedAdminHash || '';
+    const projectId = options.firebaseProjectId || process.env.FIREBASE_PROJECT_ID || '';
+    return [explicitSessionSecret, envKey, claimedHash, projectId].filter(Boolean).join('|');
+  };
+
+  const hasValidCsrfCheck = (req: Request): boolean => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      return true;
+    }
+    const requestedWith = String(req.headers['x-requested-with'] || '').trim();
+    if (requestedWith === 'MiCanalTV-Panel') {
+      return true;
+    }
+    const origin = String(req.headers.origin || '').trim();
+    const expectedHost = (
+      String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() ||
+      String(req.get('host') || '').trim()
+    ).toLowerCase();
+    if (origin && expectedHost) {
+      try {
+        if (new URL(origin).host.toLowerCase() === expectedHost) {
+          return true;
+        }
+      } catch {
+        // invalid origin
+      }
+    }
+    return false;
+  };
+
+  const verifyDirectAdminCredentials = async (
+    req: Request,
+    bodyAdminKey?: string
+  ): Promise<'key' | 'firebase' | null> => {
     const envKey = getEnvAdminKey();
     const claimedHash = store.getState().claimedAdminHash;
 
@@ -331,31 +386,55 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
     // 1. Check secret key / passcode
-    const candidateSecret = headerKey || (bearer && !bearer.includes('.') ? bearer : '');
+    const candidateSecret =
+      String(bodyAdminKey || '').trim() ||
+      headerKey ||
+      (bearer && !bearer.includes('.') ? bearer : '');
     if (candidateSecret) {
       if (envKey && timingSafeSecretEquals(candidateSecret, envKey)) {
-        next();
-        return;
+        return 'key';
       }
       if (!envKey && claimedHash && verifyAdminPassword(candidateSecret, claimedHash)) {
-        next();
-        return;
+        return 'key';
       }
     }
 
-    // 2. Optional Firebase RS256 ID Token check (only when ADMIN_API_KEY is matched OR Firebase auth is accepted alongside claimed/env)
+    // 2. Optional Firebase RS256 ID Token check
     if (bearer && bearer.split('.').length === 3) {
       const verified = await verifyFirebaseIdToken(bearer, {
         projectId: options.firebaseProjectId,
         certProvider: options.certProvider,
       });
       if (verified) {
-        // When envKey is not set (preview mode) or email matches owner, allow verified Google Admin
         if (!envKey || verified.email === 'he0bustamante@gmail.com') {
-          next();
-          return;
+          return 'firebase';
         }
       }
+    }
+
+    return null;
+  };
+
+  // Strict Admin Auth Middleware (constant-time secret OR scrypt claimed password OR verified Firebase JWT OR signed HttpOnly session cookie)
+  const requireAdmin = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const directKind = await verifyDirectAdminCredentials(req);
+    if (directKind) {
+      next();
+      return;
+    }
+
+    // 3. Persistent signed HttpOnly session cookie (survives reload, WiFi/cellular switch, and idle)
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const sessionToken = cookies[ADMIN_SESSION_COOKIE_NAME];
+    if (sessionToken && verifyAdminSessionToken(sessionToken, getSessionSecretMaterial())) {
+      if (!hasValidCsrfCheck(req)) {
+        res.status(403).json({
+          error: 'Solicitud bloqueada por validación de origen de sesión.',
+        });
+        return;
+      }
+      next();
+      return;
     }
 
     res.status(401).json({
@@ -470,7 +549,37 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     const hashed = hashAdminPassword(parsed.data.adminKey);
     store.setClaimedAdminHash(hashed);
     store.addEvent('info', 'security', 'Clave privada inicial del administrador registrada con éxito.');
+    const sessionToken = createAdminSessionToken(getSessionSecretMaterial(), { authKind: 'key' });
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(sessionToken, isHttpsRequest(req)));
     res.status(201).json({ ok: true, authMode: 'claimed' });
+  });
+
+  app.post('/api/admin/session/login', async (req, res) => {
+    const bodyAdminKey =
+      req.body && typeof req.body === 'object' && typeof (req.body as { adminKey?: unknown }).adminKey === 'string'
+        ? (req.body as { adminKey: string }).adminKey
+        : undefined;
+    const verifiedKind = await verifyDirectAdminCredentials(req, bodyAdminKey);
+    if (!verifiedKind) {
+      res.status(401).json({
+        error:
+          getAuthMode() === 'unclaimed'
+            ? 'Acceso privado pendiente de configuración inicial. Define tu clave de administrador.'
+            : 'Acceso denegado. Clave privada o sesión de administrador inválida.',
+        authMode: getAuthMode(),
+      });
+      return;
+    }
+    const sessionToken = createAdminSessionToken(getSessionSecretMaterial(), {
+      authKind: verifiedKind,
+    });
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(sessionToken, isHttpsRequest(req)));
+    res.json({ ok: true, authKind: verifiedKind });
+  });
+
+  app.post('/api/admin/session/logout', (req, res) => {
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader(isHttpsRequest(req)));
+    res.json({ ok: true });
   });
 
   // ============================================================

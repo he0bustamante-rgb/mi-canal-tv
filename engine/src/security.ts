@@ -293,6 +293,125 @@ export function ensurePathInsideDir(baseDir: string, candidatePath: string): str
   return resolvedTarget;
 }
 
+// --- Persistent HttpOnly Signed Admin Session Cookie ---
+export const ADMIN_SESSION_COOKIE_NAME = 'micanaltv_session';
+export const ADMIN_SESSION_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+
+const EPHEMERAL_FALLBACK_SESSION_KEY = crypto.randomBytes(32).toString('hex');
+
+function deriveSessionSigningKey(secretMaterial: string): Buffer {
+  const material = secretMaterial || EPHEMERAL_FALLBACK_SESSION_KEY;
+  return crypto.createHmac('sha256', 'micanaltv-admin-session-key-v1').update(material, 'utf-8').digest();
+}
+
+export function createAdminSessionToken(
+  secretMaterial: string,
+  options: { ttlSec?: number; nowSec?: number; authKind?: 'key' | 'firebase' } = {}
+): string {
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  const ttlSec = options.ttlSec ?? ADMIN_SESSION_TTL_SEC;
+  const payload = {
+    v: 1,
+    sub: 'admin',
+    kind: options.authKind ?? 'key',
+    iat: nowSec,
+    exp: nowSec + ttlSec,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', deriveSessionSigningKey(secretMaterial))
+    .update(payloadB64, 'utf-8')
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+export function verifyAdminSessionToken(
+  token: string,
+  secretMaterial: string,
+  options: { nowSec?: number } = {}
+): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0 || dotIdx !== token.lastIndexOf('.')) return false;
+
+  const payloadB64 = token.slice(0, dotIdx);
+  const providedSig = token.slice(dotIdx + 1);
+  if (!payloadB64 || !providedSig) return false;
+
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', deriveSessionSigningKey(secretMaterial))
+      .update(payloadB64, 'utf-8')
+      .digest('base64url');
+
+    const bufA = Buffer.from(providedSig, 'utf-8');
+    const bufB = Buffer.from(expectedSig, 'utf-8');
+    if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+      return false;
+    }
+
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as {
+      v?: number;
+      sub?: string;
+      exp?: number;
+    };
+    const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+    if (parsed.v !== 1 || parsed.sub !== 'admin') return false;
+    if (!Number.isFinite(parsed.exp) || (parsed.exp ?? 0) <= nowSec) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+export function buildSessionCookieHeader(token: string, isHttps: boolean): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${ADMIN_SESSION_TTL_SEC}`,
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+export function buildClearSessionCookieHeader(isHttps: boolean): string {
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
 // --- Optional Firebase RS256 ID Token Verification ---
 export type CertProvider = () => Promise<Record<string, string>>;
 

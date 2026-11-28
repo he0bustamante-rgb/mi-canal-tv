@@ -66,14 +66,21 @@ export class EngineApiClient {
   }
 
   private async buildAuthHeaders(forceRefresh = false): Promise<Record<string, string>> {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'MiCanalTV-Panel',
+    };
     if (!this.credential) return headers;
     if (this.credential.kind === 'key') {
       headers['X-Admin-Key'] = this.credential.value;
     } else {
-      const token = await this.credential.getToken(forceRefresh);
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
+      try {
+        const token = await this.credential.getToken(forceRefresh);
+        if (token) {
+          headers.Authorization = `Bearer ${token}`;
+        }
+      } catch {
+        // Network switch / temporary Google token refresh hiccup:
+        // fall through so the persistent HttpOnly session cookie can still authenticate the request.
       }
     }
     return headers;
@@ -86,6 +93,7 @@ export class EngineApiClient {
     hasRetriedAuth = false
   ): Promise<T> {
     const headers: Record<string, string> = {
+      'X-Requested-With': 'MiCanalTV-Panel',
       ...(includeAuth ? await this.buildAuthHeaders(hasRetriedAuth) : {}),
       ...((init.headers as Record<string, string> | undefined) || {}),
     };
@@ -97,6 +105,7 @@ export class EngineApiClient {
     try {
       response = await fetch(this.resolveUrl(path), {
         ...init,
+        credentials: 'include',
         headers,
       });
     } catch {
@@ -147,6 +156,22 @@ export class EngineApiClient {
       },
       false
     );
+  }
+
+  async loginSession(): Promise<{ ok: boolean; authKind: 'key' | 'firebase' }> {
+    return this.request('/api/admin/session/login', { method: 'POST' }, true);
+  }
+
+  async logoutSession(): Promise<{ ok: boolean }> {
+    return this.request('/api/admin/session/logout', { method: 'POST' }, false);
+  }
+
+  async checkSession(): Promise<EngineStatusResponse | null> {
+    try {
+      return await this.request<EngineStatusResponse>('/api/admin/status', { method: 'GET' }, false);
+    } catch {
+      return null;
+    }
   }
 
   async getStatus(): Promise<EngineStatusResponse> {
@@ -222,6 +247,7 @@ export class EngineApiClient {
     const statusAndMsg = await new Promise<{ status: number; errorMsg: string }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', this.resolveUrl('/api/admin/contents/upload/chunk'));
+      xhr.withCredentials = true;
       for (const [k, v] of Object.entries(authHeaders)) {
         xhr.setRequestHeader(k, v);
       }

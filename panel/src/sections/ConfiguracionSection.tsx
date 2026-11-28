@@ -20,6 +20,7 @@ import type {
   ScheduleBlock,
 } from '../../../shared/types.ts';
 import { engineApi } from '../lib/api.ts';
+import { copyToClipboard } from '../lib/clipboard.ts';
 import {
   isFirebaseConfigured,
   signInWithGoogleFirebase,
@@ -52,6 +53,7 @@ export function ConfiguracionSection({
 }: ConfiguracionSectionProps) {
   const [savingAudioNorm, setSavingAudioNorm] = useState(false);
   const [audioNormNotice, setAudioNormNotice] = useState<string | null>(null);
+  const [audioNormError, setAudioNormError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -77,12 +79,10 @@ export function ConfiguracionSection({
   const [remoteError, setRemoteError] = useState<string | null>(null);
 
   const copyText = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 2000);
-    } catch {
-      // ignore
     }
   };
 
@@ -97,7 +97,7 @@ export function ConfiguracionSection({
         customDomain: customDomain.trim() || undefined,
       });
 
-      // Trigger real file download automatically
+      // Trigger real file download automatically (delay revokeObjectURL for mobile browsers)
       const blob = new Blob([res.scriptContent], { type: 'text/plain;charset=utf-8' });
       const blobUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -106,7 +106,7 @@ export function ConfiguracionSection({
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(blobUrl);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
 
       setInstallerResult({
         filename: res.filename,
@@ -200,6 +200,7 @@ export function ConfiguracionSection({
               const nextVal = !channel.audioNormalization;
               setSavingAudioNorm(true);
               setAudioNormNotice(null);
+              setAudioNormError(null);
               try {
                 await onSaveChannel({ audioNormalization: nextVal });
                 setAudioNormNotice(
@@ -208,6 +209,12 @@ export function ConfiguracionSection({
                     : 'Normalización de audio desactivada y guardada en engine-state.json.'
                 );
                 window.setTimeout(() => setAudioNormNotice(null), 3500);
+              } catch (err) {
+                setAudioNormError(
+                  err instanceof Error
+                    ? err.message
+                    : 'No se pudo guardar el ajuste de normalización de audio.'
+                );
               } finally {
                 setSavingAudioNorm(false);
               }
@@ -225,6 +232,12 @@ export function ConfiguracionSection({
                 : 'Desactivada'}
           </button>
         </div>
+
+        {audioNormError && (
+          <p role="alert" className="text-xs text-[#FDA4AF] font-medium">
+            {audioNormError}
+          </p>
+        )}
 
         {audioNormNotice && (
           <p className="text-xs text-[#6EE7B7] font-medium">{audioNormNotice}</p>
@@ -337,7 +350,7 @@ export function ConfiguracionSection({
                 className="min-h-[38px] px-3 rounded-lg bg-[#1A2232] text-white font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
                 {copiedKey === 'cmd' ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5" />}
-                Copiar
+                {copiedKey === 'cmd' ? 'Copiado' : 'Copiar'}
               </button>
             </div>
             <div className="flex items-center gap-2">
@@ -351,7 +364,7 @@ export function ConfiguracionSection({
                 className="min-h-[36px] px-3 rounded-lg bg-[#1A2232] text-white font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
               >
                 {copiedKey === 'adminKey' ? <Check className="w-3.5 h-3.5 text-[#10B981]" /> : <Copy className="w-3.5 h-3.5" />}
-                Copiar
+                {copiedKey === 'adminKey' ? 'Copiado' : 'Copiar'}
               </button>
             </div>
           </div>

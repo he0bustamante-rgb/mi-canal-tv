@@ -197,6 +197,33 @@ export function HlsPreviewPlayer({
     return cleanup;
   }, [isYouTubeOnAir, signalReady, effectiveSrc, m3u8Url, reloadNonce]);
 
+  // Recover HLS playback automatically when returning online (e.g. cellular <-> WiFi switch) or waking tab
+  useEffect(() => {
+    const handleRecover = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (isYouTubeOnAir || !signalReady) return;
+      const hls = hlsRef.current;
+      if (hls) {
+        try {
+          hls.startLoad();
+        } catch {
+          setReloadNonce((n) => n + 1);
+        }
+      }
+      const video = videoRef.current;
+      if (video && video.paused && !needsUserPlay) {
+        video.play().catch(() => {});
+      }
+    };
+
+    window.addEventListener('online', handleRecover);
+    document.addEventListener('visibilitychange', handleRecover);
+    return () => {
+      window.removeEventListener('online', handleRecover);
+      document.removeEventListener('visibilitychange', handleRecover);
+    };
+  }, [isYouTubeOnAir, signalReady, needsUserPlay]);
+
   // Integrated YouTube IFrame Player effect (inside the EXACT same 16:9 TV channel monitor!)
   const activeMediaId = currentMedia?.id || null;
   const activeMediaKnownDuration = currentMedia?.durationSec || 0;
@@ -415,12 +442,38 @@ export function HlsPreviewPlayer({
   };
 
   const handleFullscreen = () => {
-    const el = frameWrapperRef.current;
+    const el = frameWrapperRef.current as (HTMLDivElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    }) | null;
+    const video = videoRef.current as (HTMLVideoElement & {
+      webkitEnterFullscreen?: () => void;
+    }) | null;
     if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    } else if (typeof el.requestFullscreen === 'function') {
-      void el.requestFullscreen().catch(() => {});
+
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      if (typeof doc.exitFullscreen === 'function') {
+        void doc.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        void doc.webkitExitFullscreen();
+      }
+      return;
+    }
+
+    if (typeof el.requestFullscreen === 'function') {
+      void el.requestFullscreen().catch(() => {
+        if (!isYouTubeOnAir && video && typeof video.webkitEnterFullscreen === 'function') {
+          video.webkitEnterFullscreen();
+        }
+      });
+    } else if (typeof el.webkitRequestFullscreen === 'function') {
+      void el.webkitRequestFullscreen();
+    } else if (!isYouTubeOnAir && video && typeof video.webkitEnterFullscreen === 'function') {
+      video.webkitEnterFullscreen();
     }
   };
 

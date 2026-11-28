@@ -12,6 +12,7 @@ import {
 import type { EngineStatusResponse, RtmpConfigResponse } from '../../../shared/types.ts';
 import { HlsPreviewPlayer } from '../components/HlsPreviewPlayer.tsx';
 import { engineApi } from '../lib/api.ts';
+import { copyToClipboard } from '../lib/clipboard.ts';
 
 interface EnVivoSectionProps {
   status: EngineStatusResponse;
@@ -37,12 +38,10 @@ export function EnVivoSection({
   const [confirmRotate, setConfirmRotate] = useState(false);
 
   const copyValue = async (field: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyToClipboard(value);
+    if (ok) {
       setCopiedField(field);
       window.setTimeout(() => setCopiedField(null), 2000);
-    } catch {
-      // ignore
     }
   };
 
@@ -154,7 +153,7 @@ export function EnVivoSection({
                     ) : (
                       <Copy className="w-3.5 h-3.5" />
                     )}
-                    Copiar
+                    {copiedField === 'server' ? 'Copiado' : 'Copiar'}
                   </button>
                 </div>
               </div>
@@ -185,7 +184,7 @@ export function EnVivoSection({
                     ) : (
                       <Copy className="w-3.5 h-3.5" />
                     )}
-                    Copiar
+                    {copiedField === 'key' ? 'Copiado' : 'Copiar'}
                   </button>
                 </div>
               </div>

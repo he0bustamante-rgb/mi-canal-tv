@@ -226,7 +226,7 @@ export function InicioSection({
         {status.enabledCount === 0 && (
           <div className="text-xs text-[#F59E0B] flex flex-wrap items-center justify-between gap-2 pt-1">
             <span>
-              Agrega y habilita al menos un video (MP4, M3U8 o YouTube) en Contenidos para iniciar la programación automática.
+              Agrega y habilita al menos un video (MP4 o M3U8) en Contenidos para iniciar la programación automática.
             </span>
             <button
               type="button"
@@ -396,11 +396,6 @@ export function InicioSection({
                     </button>
                   </div>
                 </div>
-                {status.enabledCount > status.hlsEnabledCount && (
-                  <p className="text-[11px] text-[#94A3B8] leading-relaxed pt-1 border-t border-[#1E2636]">
-                    Los videos de YouTube se reproducen automáticamente en secuencia dentro del monitor de este canal (reproductor oficial). En VLC/IPTV externo se emiten tus archivos subidos, enlaces MP4/M3U8 y señal RTMP en vivo.
-                  </p>
-                )}
               </div>
             ) : (
               <p className="text-xs text-[#94A3B8] leading-relaxed">

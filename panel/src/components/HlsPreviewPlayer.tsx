@@ -654,7 +654,7 @@ export function HlsPreviewPlayer({
               <p className="text-xs text-[#64748B] leading-relaxed">
                 {phase === 'esperando_rtmp'
                   ? 'En cuanto conectes tu transmisión RTMP, este monitor reproducirá tu señal en vivo.'
-                  : 'Pulsa Iniciar transmisión para reproducir en secuencia tu programación (MP4, M3U8 y YouTube) en este monitor.'}
+                  : 'Pulsa Iniciar transmisión para reproducir en secuencia tu programación (MP4 y M3U8) en este monitor.'}
               </p>
             </div>
           </div>

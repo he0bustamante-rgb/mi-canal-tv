@@ -42,7 +42,7 @@ import {
 } from './security.ts';
 import { EngineStateStore, generateRecordId } from './stateStore.ts';
 import { getChannelLocalClock, normalizeTimeZone } from './timeUtils.ts';
-import { extractYouTubeVideoId, validateYouTubeVideo } from './youtube.ts';
+import { extractYouTubeVideoId } from './youtube.ts';
 
 interface AuthenticatedRequest extends Request {
   authRole?: UserRole;
@@ -1797,27 +1797,6 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     }
 
     try {
-      if (extractYouTubeVideoId(parsed.data.url)) {
-        const yt = await validateYouTubeVideo(parsed.data.url, {
-          fetchImpl: options.youtubeFetchImpl,
-        });
-        res.json({
-          valid: true,
-          durationSec: 0,
-          videoCodec: 'youtube',
-          audioCodec: 'youtube',
-          hasAudio: true,
-          width: 1280,
-          height: 720,
-          isLiveSource: false,
-          suggestedTitle: yt.title,
-          message: yt.message,
-          thumbnailUrl: yt.thumbnailUrl,
-          videoId: yt.videoId,
-        });
-        return;
-      }
-
       await validateExternalMediaUrl(parsed.data.url, {
         dnsResolver: options.dnsResolver,
         allowLoopbackForTests: options.allowLoopbackForTests,
@@ -1839,46 +1818,6 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     }
 
     try {
-      if (extractYouTubeVideoId(parsed.data.url)) {
-        const validated = await validateYouTubeVideo(parsed.data.url, {
-          fetchImpl: options.youtubeFetchImpl,
-        });
-        let coverUrl = validated.thumbnailUrl;
-        if (parsed.data.coverUrl) {
-          await validateExternalMediaUrl(parsed.data.coverUrl, {
-            dnsResolver: options.dnsResolver,
-            allowLoopbackForTests: options.allowLoopbackForTests,
-          });
-          coverUrl = parsed.data.coverUrl;
-        }
-        const nowIso = new Date().toISOString();
-        const existing = store.getState().contents;
-        const item: MediaItem = {
-          id: generateRecordId('med'),
-          title: (parsed.data.title || validated.title || `Video de YouTube (${validated.videoId})`).slice(0, 160),
-          sourceType: 'youtube',
-          url: validated.canonicalUrl,
-          youtubeVideoId: validated.videoId,
-          coverUrl,
-          enabled: parsed.data.enabled,
-          order: existing.length,
-          durationSec: 0,
-          videoCodec: 'youtube',
-          audioCodec: 'youtube',
-          hasAudio: true,
-          width: 1280,
-          height: 720,
-          isLiveSource: false,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        store.setContents([...existing, item]);
-        engine.notifyPlaylistUpdated();
-        store.addEvent('info', 'content', `Video de YouTube agregado a la biblioteca: "${item.title}".`);
-        res.status(201).json(item);
-        return;
-      }
-
       await validateExternalMediaUrl(parsed.data.url, {
         dnsResolver: options.dnsResolver,
         allowLoopbackForTests: options.allowLoopbackForTests,
@@ -1924,86 +1863,16 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     }
   });
 
-  const YouTubeValidateSchema = z.object({
-    url: z.string().trim().min(8).max(1000),
+  app.post('/api/admin/contents/youtube/validate', requireAdmin, (_req, res) => {
+    res.status(410).json({
+      error: 'La carga de videos desde YouTube fue eliminada. Usa enlaces directos MP4/M3U8 o sube archivos propios.',
+    });
   });
 
-  const YouTubeAddSchema = z.object({
-    url: z.string().trim().min(8).max(1000),
-    title: z.string().trim().max(160).optional().default(''),
-    coverUrl: z.string().trim().max(1000).optional().default(''),
-    enabled: z.boolean().optional().default(true),
-  });
-
-  app.post('/api/admin/contents/youtube/validate', requireAdmin, async (req, res) => {
-    const parsed = YouTubeValidateSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Pega un enlace válido de YouTube.' });
-      return;
-    }
-
-    try {
-      const result = await validateYouTubeVideo(parsed.data.url, {
-        fetchImpl: options.youtubeFetchImpl,
-      });
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'No se pudo validar el video de YouTube.',
-      });
-    }
-  });
-
-  app.post('/api/admin/contents/youtube', requireAdmin, async (req, res) => {
-    const parsed = YouTubeAddSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Datos de video de YouTube inválidos.' });
-      return;
-    }
-
-    try {
-      const validated = await validateYouTubeVideo(parsed.data.url, {
-        fetchImpl: options.youtubeFetchImpl,
-      });
-      let coverUrl = validated.thumbnailUrl;
-      if (parsed.data.coverUrl) {
-        await validateExternalMediaUrl(parsed.data.coverUrl, {
-          dnsResolver: options.dnsResolver,
-          allowLoopbackForTests: options.allowLoopbackForTests,
-        });
-        coverUrl = parsed.data.coverUrl;
-      }
-
-      const nowIso = new Date().toISOString();
-      const existing = store.getState().contents;
-      const item: MediaItem = {
-        id: generateRecordId('med'),
-        title: (parsed.data.title || validated.title || `Video de YouTube (${validated.videoId})`).slice(0, 160),
-        sourceType: 'youtube',
-        url: validated.canonicalUrl,
-        youtubeVideoId: validated.videoId,
-        coverUrl,
-        enabled: parsed.data.enabled,
-        order: existing.length,
-        durationSec: 0,
-        videoCodec: 'youtube',
-        audioCodec: 'youtube',
-        hasAudio: true,
-        width: 1280,
-        height: 720,
-        isLiveSource: false,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      store.setContents([...existing, item]);
-      engine.notifyPlaylistUpdated();
-      store.addEvent('info', 'content', `Video de YouTube agregado a la biblioteca: "${item.title}".`);
-      res.status(201).json(item);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'No se pudo agregar el video de YouTube.',
-      });
-    }
+  app.post('/api/admin/contents/youtube', requireAdmin, (_req, res) => {
+    res.status(410).json({
+      error: 'La carga de videos desde YouTube fue eliminada. Usa enlaces directos MP4/M3U8 o sube archivos propios.',
+    });
   });
 
   app.post(

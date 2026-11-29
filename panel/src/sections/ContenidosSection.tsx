@@ -13,12 +13,10 @@ import {
   Trash2,
   Upload,
   X,
-  Youtube,
 } from 'lucide-react';
 import type {
   MediaItem,
   MediaValidationResult,
-  YouTubeValidationResult,
 } from '../../../shared/types.ts';
 import { engineApi } from '../lib/api.ts';
 import { deleteVideoFromVault, saveVideoToVault } from '../lib/localVideoVault.ts';
@@ -93,13 +91,6 @@ export function ContenidosSection({
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
 
-  // YouTube state
-  const [ytUrl, setYtUrl] = useState('');
-  const [ytTitle, setYtTitle] = useState('');
-  const [ytValidating, setYtValidating] = useState(false);
-  const [ytAdding, setYtAdding] = useState(false);
-  const [ytPreview, setYtPreview] = useState<YouTubeValidationResult | null>(null);
-
   // Inline editing & delete confirmation state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -152,64 +143,12 @@ export function ContenidosSection({
       setCoverUrl('');
       setUrlIsBumper(false);
       setProbeResult(null);
-      setNotice(
-        created.sourceType === 'youtube'
-          ? `Video de YouTube "${created.title}" agregado a la biblioteca.`
-          : `Contenido "${created.title}" agregado y verificado.`
-      );
+      setNotice(`Contenido "${created.title}" agregado y verificado.`);
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo agregar el enlace.');
     } finally {
       setAddingUrl(false);
-    }
-  };
-
-  const handleValidateYouTube = async () => {
-    setError(null);
-    setNotice(null);
-    setYtPreview(null);
-    if (!ytUrl.trim()) {
-      setError('Pega primero un enlace de YouTube.');
-      return;
-    }
-    setYtValidating(true);
-    try {
-      const res = await engineApi.validateYouTubeUrl(ytUrl.trim());
-      setYtPreview(res);
-      if (!ytTitle.trim() && res.title) {
-        setYtTitle(res.title);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo validar el video de YouTube.');
-    } finally {
-      setYtValidating(false);
-    }
-  };
-
-  const handleAddYouTube = async (e: FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-    if (!ytUrl.trim()) {
-      setError('Pega un enlace de YouTube antes de agregar.');
-      return;
-    }
-    setYtAdding(true);
-    try {
-      const created = await engineApi.addYouTubeContent({
-        url: ytUrl.trim(),
-        title: ytTitle.trim() || undefined,
-      });
-      setYtUrl('');
-      setYtTitle('');
-      setYtPreview(null);
-      setNotice(`Video de YouTube "${created.title}" agregado a la biblioteca.`);
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo agregar el video de YouTube.');
-    } finally {
-      setYtAdding(false);
     }
   };
 
@@ -388,7 +327,7 @@ export function ContenidosSection({
       <div>
         <h2 className="text-xl font-extrabold text-white">Contenidos</h2>
         <p className="text-sm text-[#94A3B8] mt-1">
-          Agrega enlaces directos MP4 o M3U8, sube archivos de video al servidor o incorpora videos de YouTube mediante su enlace oficial.
+          Agrega enlaces directos MP4 o M3U8 o sube archivos de video propios al servidor.
         </p>
       </div>
 
@@ -404,102 +343,6 @@ export function ContenidosSection({
           <span>{notice}</span>
         </div>
       )}
-
-      {/* Add Video from YouTube Card */}
-      <form
-        onSubmit={handleAddYouTube}
-        className="bg-[#111620] border border-[#222B3B] rounded-xl p-5 space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-bold text-white">
-            <Youtube className="w-4 h-4 text-[#F43F5E]" />
-            <h3>AGREGAR VIDEO DESDE YOUTUBE</h3>
-          </div>
-          <span className="text-[11px] text-[#94A3B8]">
-            Reproducción integrada oficial · Sin descargar MP4
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
-          <div className="lg:col-span-7">
-            <label htmlFor="youtube-url" className="block text-xs font-semibold text-[#CBD5E1] mb-1.5">
-              Pegar enlace de YouTube
-            </label>
-            <input
-              id="youtube-url"
-              type="url"
-              required
-              value={ytUrl}
-              onChange={(e) => {
-                setYtUrl(e.target.value);
-                setYtPreview(null);
-              }}
-              placeholder="https://www.youtube.com/watch?v=... · https://youtu.be/... · https://www.youtube.com/shorts/..."
-              className="w-full min-h-[44px] rounded-lg bg-[#0A0D12] border border-[#263042] focus:border-[#E11D48] focus:outline-none px-3.5 text-sm font-mono-tabular text-white placeholder:text-[#475569]"
-            />
-          </div>
-
-          <div className="lg:col-span-5">
-            <label htmlFor="youtube-title" className="block text-xs font-semibold text-[#CBD5E1] mb-1.5">
-              Título del video (opcional)
-            </label>
-            <input
-              id="youtube-title"
-              type="text"
-              maxLength={160}
-              value={ytTitle}
-              onChange={(e) => setYtTitle(e.target.value)}
-              placeholder="Se detecta automáticamente al validar"
-              className="w-full min-h-[44px] rounded-lg bg-[#0A0D12] border border-[#263042] focus:border-[#E11D48] focus:outline-none px-3.5 text-sm text-white placeholder:text-[#475569]"
-            />
-          </div>
-        </div>
-
-        {ytPreview && (
-          <div className="rounded-xl bg-[#0A0D12] border border-[#10B981]/35 p-3.5 flex flex-col sm:flex-row items-start sm:items-center gap-4">
-            <img
-              src={ytPreview.thumbnailUrl}
-              alt={ytTitle.trim() || ytPreview.title}
-              className="w-full sm:w-40 aspect-video rounded-lg object-cover border border-[#222B3B] shrink-0 bg-black"
-            />
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-[#E11D48]/15 text-[#FDA4AF] border border-[#E11D48]/40">
-                  YouTube
-                </span>
-                <span className="text-[11px] font-mono-tabular text-[#94A3B8]">
-                  ID: {ytPreview.videoId}
-                </span>
-              </div>
-              <div className="text-sm font-bold text-white break-words">
-                {ytTitle.trim() || ytPreview.title}
-              </div>
-              <p className="text-xs text-[#6EE7B7]">{ytPreview.message}</p>
-            </div>
-          </div>
-        )}
-
-        <div className="flex flex-wrap gap-3">
-          <button
-            type="button"
-            disabled={ytValidating || ytAdding}
-            onClick={() => void handleValidateYouTube()}
-            className="min-h-[44px] px-4 rounded-lg bg-[#1A2232] hover:bg-[#242F44] border border-[#2B374D] disabled:opacity-50 text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors cursor-pointer"
-          >
-            <SearchCheck className="w-4 h-4 text-[#F43F5E]" />
-            {ytValidating ? 'Validando video...' : 'VALIDAR VIDEO'}
-          </button>
-
-          <button
-            type="submit"
-            disabled={ytAdding || ytValidating}
-            className="min-h-[44px] px-5 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-sm font-bold text-white inline-flex items-center gap-2 transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            {ytAdding ? 'Agregando...' : 'AGREGAR A LA BIBLIOTECA'}
-          </button>
-        </div>
-      </form>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Add Direct URL Form */}
@@ -565,17 +408,11 @@ export function ContenidosSection({
           {probeResult && (
             <div className="rounded-lg bg-[#10B981]/10 border border-[#10B981]/30 p-3.5 text-xs text-[#A7F3D0] space-y-1">
               <div className="font-semibold text-white">{probeResult.message}</div>
-              {probeResult.videoCodec === 'youtube' ? (
-                <div className="text-[#6EE7B7]">
-                  Video de YouTube detectado automáticamente · Se agregará con reproductor oficial integrado.
-                </div>
-              ) : (
-                <div className="font-mono-tabular text-[#6EE7B7]">
-                  {probeResult.width}×{probeResult.height} · Video: {probeResult.videoCodec.toUpperCase()} · Audio:{' '}
-                  {probeResult.hasAudio ? probeResult.audioCodec.toUpperCase() : 'Sin pista (se inyectará silencio AAC)'} · Duración:{' '}
-                  {formatDuration(probeResult.durationSec, probeResult.isLiveSource)}
-                </div>
-              )}
+              <div className="font-mono-tabular text-[#6EE7B7]">
+                {probeResult.width}×{probeResult.height} · Video: {probeResult.videoCodec.toUpperCase()} · Audio:{' '}
+                {probeResult.hasAudio ? probeResult.audioCodec.toUpperCase() : 'Sin pista (se inyectará silencio AAC)'} · Duración:{' '}
+                {formatDuration(probeResult.durationSec, probeResult.isLiveSource)}
+              </div>
             </div>
           )}
 

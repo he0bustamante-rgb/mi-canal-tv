@@ -177,13 +177,11 @@ describe('MI CANAL TV — Pruebas reales extremo a extremo con FFmpeg, ffprobe y
     expect(body.m3u8Url).toBeNull();
     expect(body.m3uUrl).toBeNull();
 
-    const ytAutoAccept = await request(server)
+    const ytReject = await request(server)
       .post('/api/admin/contents/validate')
       .set('X-Admin-Key', adminKey)
       .send({ url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' });
-    expect(ytAutoAccept.status).toBe(200);
-    expect(ytAutoAccept.body.valid).toBe(true);
-    expect(ytAutoAccept.body.videoCodec).toBe('youtube');
+    expect(ytReject.status).toBe(400);
 
     const fbReject = await request(server)
       .post('/api/admin/contents')
@@ -474,109 +472,25 @@ describe('MI CANAL TV — Pruebas reales extremo a extremo con FFmpeg, ffprobe y
     expect(winInstaller.body.scriptContent).toContain('docker compose up -d --build');
   }, 20000);
 
-  it('valida URLs de YouTube (normal, corta y Shorts), obtiene portada, guarda en biblioteca y persiste tras reinicio', async () => {
-    // 1. Standard watch URL (live YouTube oEmbed!)
-    const valStandard = await request(server)
+  it('bloquea la carga y validación de enlaces de YouTube (410 en endpoints de YouTube y 400 en contenidos)', async () => {
+    const valRes = await request(server)
       .post('/api/admin/contents/youtube/validate')
       .set('X-Admin-Key', adminKey)
       .send({ url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw' });
-    expect(valStandard.status).toBe(200);
-    expect(valStandard.body.valid).toBe(true);
-    expect(valStandard.body.videoId).toBe('jNQXAC9IVRw');
-    expect(valStandard.body.thumbnailUrl).toMatch(/^https:\/\/i\.ytimg\.com\/vi\/jNQXAC9IVRw\//);
-    expect(valStandard.body.title.length).toBeGreaterThan(0);
+    expect(valRes.status).toBe(410);
 
-    // 2. Short youtu.be URL
-    const valShort = await request(server)
-      .post('/api/admin/contents/youtube/validate')
-      .set('X-Admin-Key', adminKey)
-      .send({ url: 'https://youtu.be/jNQXAC9IVRw?t=5' });
-    expect(valShort.status).toBe(200);
-    expect(valShort.body.videoId).toBe('jNQXAC9IVRw');
-
-    // 3. YouTube Shorts URL
-    const valShorts = await request(server)
-      .post('/api/admin/contents/youtube/validate')
-      .set('X-Admin-Key', adminKey)
-      .send({ url: 'https://www.youtube.com/shorts/jNQXAC9IVRw' });
-    expect(valShorts.status).toBe(200);
-    expect(valShorts.body.videoId).toBe('jNQXAC9IVRw');
-
-    // 4. Invalid URL rejected clearly
-    const valInvalid = await request(server)
-      .post('/api/admin/contents/youtube/validate')
-      .set('X-Admin-Key', adminKey)
-      .send({ url: 'https://example.com/no-es-youtube' });
-    expect(valInvalid.status).toBe(400);
-
-    // 5. Save YouTube item to library with custom title
-    const addedYt = await request(server)
+    const addYtRes = await request(server)
       .post('/api/admin/contents/youtube')
       .set('X-Admin-Key', adminKey)
-      .send({
-        url: 'https://youtu.be/jNQXAC9IVRw',
-        title: 'Primer Video en YouTube',
-      });
-    expect(addedYt.status).toBe(201);
-    expect(addedYt.body.sourceType).toBe('youtube');
-    expect(addedYt.body.youtubeVideoId).toBe('jNQXAC9IVRw');
-    expect(addedYt.body.coverUrl).toMatch(/^https:\/\/i\.ytimg\.com\/vi\/jNQXAC9IVRw\//);
-    expect(addedYt.body.title).toBe('Primer Video en YouTube');
-    const ytId = addedYt.body.id as string;
+      .send({ url: 'https://youtu.be/jNQXAC9IVRw', title: 'No permitido' });
+    expect(addYtRes.status).toBe(410);
 
-    // 6. Edit title & verify it persists after simulated server restart (fresh EngineStateStore load)
-    const patchedYt = await request(server)
-      .patch(`/api/admin/contents/${ytId}`)
+    const addGenericYt = await request(server)
+      .post('/api/admin/contents')
       .set('X-Admin-Key', adminKey)
-      .send({ title: 'Video YouTube Editado' });
-    expect(patchedYt.status).toBe(200);
-    expect(patchedYt.body.title).toBe('Video YouTube Editado');
-
-    const reloadedStore = new EngineStateStore(dataDir);
-    const persistedYt = reloadedStore.getState().contents.find((c) => c.id === ytId);
-    expect(persistedYt).toBeDefined();
-    expect(persistedYt?.sourceType).toBe('youtube');
-    expect(persistedYt?.youtubeVideoId).toBe('jNQXAC9IVRw');
-    expect(persistedYt?.title).toBe('Video YouTube Editado');
-
-    // 7. Verify YouTube items play seamlessly in the unified linear channel programming (play-now, duration, item-ended -> next item)
-    const playNowYt = await request(server)
-      .post(`/api/admin/contents/${ytId}/play-now`)
-      .set('X-Admin-Key', adminKey);
-    expect(playNowYt.status).toBe(200);
-
-    const statusYt = await request(server)
-      .get('/api/admin/status')
-      .set('X-Admin-Key', adminKey);
-    expect(statusYt.status).toBe(200);
-    expect(statusYt.body.engineRunning).toBe(true);
-    expect(statusYt.body.currentMedia?.id).toBe(ytId);
-    expect(statusYt.body.currentMedia?.sourceType).toBe('youtube');
-    expect(statusYt.body.currentMediaStartedAtIso).toBeTruthy();
-    expect(statusYt.body.nextMedia).toBeTruthy();
-    expect(statusYt.body.nextMedia?.id).not.toBe(ytId);
-
-    const reportDur = await request(server)
-      .post('/api/admin/engine/report-duration')
-      .set('X-Admin-Key', adminKey)
-      .send({ mediaId: ytId, durationSec: 19 });
-    expect(reportDur.status).toBe(200);
-
-    const endedRes = await request(server)
-      .post('/api/admin/engine/item-ended')
-      .set('X-Admin-Key', adminKey)
-      .send({ mediaId: ytId });
-    expect(endedRes.status).toBe(200);
-    expect(endedRes.body.currentMedia?.id).toBe(statusYt.body.nextMedia?.id);
-
-    await request(server).post('/api/admin/engine/stop').set('X-Admin-Key', adminKey);
-
-    // 8. Delete YouTube item cleanly
-    const delYt = await request(server)
-      .delete(`/api/admin/contents/${ytId}`)
-      .set('X-Admin-Key', adminKey);
-    expect(delYt.status).toBe(200);
-  }, 20000);
+      .send({ url: 'https://www.youtube.com/watch?v=jNQXAC9IVRw', title: 'No permitido' });
+    expect(addGenericYt.status).toBe(400);
+  }, 15000);
 
   it('restaura biblioteca y programación tras reinicio efímero y re-vincula archivo MP4 sin duplicar', async () => {
     const restoredUploadId = 'med_restored_clip_01';

@@ -83,14 +83,14 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [autoLoginBusy, setAutoLoginBusy] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
-  const [role, setRole] = useState<UserRole>('owner');
-  const [authUsername, setAuthUsername] = useState<string>('propietario');
+  const [role, setRole] = useState<UserRole>('client');
+  const [authUsername, setAuthUsername] = useState<string>('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const manualSignOutRef = useRef(false);
   const authenticatedRef = useRef(false);
   authenticatedRef.current = authenticated;
-  const roleRef = useRef<UserRole>('owner');
+  const roleRef = useRef<UserRole>('client');
   roleRef.current = role;
   const firebaseUserRef = useRef<User | null>(null);
   firebaseUserRef.current = firebaseUser;
@@ -163,14 +163,13 @@ export default function App() {
     void testFirebaseConnection();
     const unsub = subscribeFirebaseAuth((user) => {
       setFirebaseUser(user);
-      if (user && !manualSignOutRef.current) {
+      if (user && !manualSignOutRef.current && !authenticatedRef.current) {
+        // Never overwrite an active client cookie session with a lingering Firebase owner token
         engineApi.setCredential({
           kind: 'firebase',
           getToken: (forceRefresh) => user.getIdToken(Boolean(forceRefresh)),
         });
-        if (!authenticatedRef.current) {
-          void authenticateWithFirebaseUser(user);
-        }
+        void authenticateWithFirebaseUser(user);
       }
     });
     return unsub;
@@ -216,9 +215,9 @@ export default function App() {
       return;
     }
 
-    // Try silent re-auth with Firebase user if signed in before kicking back to AuthGate
+    // Try silent re-auth with Firebase user only for owner sessions before kicking back to AuthGate
     const fbUser = firebaseUserRef.current;
-    if (fbUser && !manualSignOutRef.current) {
+    if (fbUser && !manualSignOutRef.current && roleRef.current === 'owner') {
       try {
         await fbUser.getIdToken(true);
         engineApi.setCredential({
@@ -259,7 +258,12 @@ export default function App() {
       ]);
       consecutive401Ref.current = 0;
       setStatus(st);
-      if (st.role) setRole(st.role);
+      if (st.role) {
+        setRole(st.role);
+        if (st.role !== 'owner') {
+          setSystemStats(null);
+        }
+      }
       if (st.username) setAuthUsername(st.username);
       setContents(cnt);
       setSchedule(sch);
@@ -405,6 +409,12 @@ export default function App() {
       const st = await engineApi.getStatus();
       consecutive401Ref.current = 0;
       setStatus(st);
+      if (st.role === 'client' || st.role === 'owner') {
+        setRole(st.role);
+        if (st.role !== 'owner') {
+          setSystemStats(null);
+        }
+      }
       setGlobalError(null);
 
       // Detect a silent preview-server reset while the tab was kept open
@@ -626,8 +636,11 @@ export default function App() {
           setAuthError(null);
           setRole(info.role);
           setAuthUsername(info.username || (info.role === 'owner' ? 'propietario' : 'cliente'));
-          if (info.role === 'client' && section === 'configuracion') {
-            setSection('inicio');
+          if (info.role === 'client') {
+            setSystemStats(null);
+            if (section === 'configuracion') {
+              setSection('inicio');
+            }
           }
           setAuthenticated(true);
         }}
@@ -815,7 +828,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-5">
-        {role === 'owner' && <SystemHealthBar stats={systemStats} />}
+        {role === 'owner' && status.role === 'owner' && <SystemHealthBar stats={systemStats} />}
 
         {restoreBanner && (
           <div className="rounded-lg bg-[#38BDF8]/10 border border-[#38BDF8]/35 px-4 py-3 text-sm text-[#BAE6FD]">

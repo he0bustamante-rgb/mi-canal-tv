@@ -3,7 +3,7 @@ import { KeyRound, Lock, Radio, ShieldCheck, User as UserIcon } from 'lucide-rea
 import type { User } from 'firebase/auth';
 import type { UserRole } from '../../../shared/types.ts';
 import { engineApi, EngineApiError } from '../lib/api.ts';
-import { isFirebaseConfigured, signInWithGoogleFirebase } from '../lib/firebase.ts';
+import { isFirebaseConfigured, signInWithGoogleFirebase, signOutFirebase } from '../lib/firebase.ts';
 
 interface AuthGateProps {
   authMode: 'env' | 'claimed' | 'unclaimed';
@@ -65,6 +65,7 @@ export function AuthGate({
     setLoading(true);
     try {
       engineApi.setCredential(null);
+      await signOutFirebase().catch(() => {});
       const res = await engineApi.loginClient(userTrim, clientPassword);
       await engineApi.getStatus();
       onAuthenticated({ role: res.role || 'client', username: res.username || userTrim });

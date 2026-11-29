@@ -711,4 +711,78 @@ describe('MI CANAL TV — Sistema de 2 Roles, Cuotas, Ticker, Purga y Multi-Cana
     expect(rtmp1.body.rtmpApp).toBe('live');
     expect(rtmp2.body.rtmpApp).toBe('canal2');
   });
+
+  it('7. Resuelve la URL pública RTMP desde X-Forwarded-Host / PUBLIC_HOST y nunca devuelve 127.0.0.1 ni localhost', async () => {
+    const prevRtmpHost = process.env.RTMP_HOST;
+    const prevPublicHost = process.env.PUBLIC_HOST;
+    const prevPublicBaseUrl = process.env.PUBLIC_BASE_URL;
+    const prevAppUrl = process.env.APP_URL;
+
+    try {
+      process.env.RTMP_HOST = '127.0.0.1';
+      delete process.env.PUBLIC_HOST;
+      delete process.env.PUBLIC_BASE_URL;
+      delete process.env.APP_URL;
+
+      const root = path.join(tmpRoot, 'rtmp-host');
+      const { app, engine } = createEngineApp({
+        dataDir: path.join(root, 'data'),
+        hlsDir: path.join(root, 'hls'),
+        adminApiKey: 'rtmp-host-secret-123',
+        enablePublicTunnel: false,
+        httpPort: 3099,
+        instanceId: '3099',
+        rtmpPort: 1935,
+        rtmpApp: 'live',
+      });
+      cleanupCallbacks.push(() => engine.destroy());
+
+      // Behind Caddy reverse proxy with X-Forwarded-Host
+      const viaCaddy = await request(app)
+        .get('/api/admin/rtmp')
+        .set('X-Admin-Key', 'rtmp-host-secret-123')
+        .set('X-Forwarded-Host', '185-189-1-0.sslip.io')
+        .expect(200);
+      expect(viaCaddy.body.rtmpServerUrl).toBe('rtmp://185-189-1-0.sslip.io:1935/live');
+      expect(viaCaddy.body.fullPushUrl).toBe(
+        `rtmp://185-189-1-0.sslip.io:1935/live/${viaCaddy.body.streamKey}`
+      );
+
+      // Direct IP via Host header with port
+      const viaDirectIp = await request(app)
+        .get('/api/admin/rtmp')
+        .set('X-Admin-Key', 'rtmp-host-secret-123')
+        .set('Host', '185.189.1.0:3000')
+        .expect(200);
+      expect(viaDirectIp.body.rtmpServerUrl).toBe('rtmp://185.189.1.0:1935/live');
+
+      // Explicit PUBLIC_HOST overrides Host/X-Forwarded-Host and works on rotate-key
+      process.env.PUBLIC_HOST = '185.189.1.0';
+      const viaPublicHost = await request(app)
+        .post('/api/admin/rtmp/rotate-key')
+        .set('X-Admin-Key', 'rtmp-host-secret-123')
+        .set('X-Forwarded-Host', '185-189-1-0.sslip.io')
+        .expect(200);
+      expect(viaPublicHost.body.rtmpServerUrl).toBe('rtmp://185.189.1.0:1935/live');
+
+      // Pure localhost request must never expose 127.0.0.1 or localhost
+      delete process.env.PUBLIC_HOST;
+      const viaLocalhost = await request(app)
+        .get('/api/admin/rtmp')
+        .set('X-Admin-Key', 'rtmp-host-secret-123')
+        .set('Host', 'localhost:3000')
+        .expect(200);
+      expect(viaLocalhost.body.rtmpServerUrl).not.toContain('127.0.0.1');
+      expect(viaLocalhost.body.rtmpServerUrl).not.toContain('localhost');
+    } finally {
+      if (prevRtmpHost === undefined) delete process.env.RTMP_HOST;
+      else process.env.RTMP_HOST = prevRtmpHost;
+      if (prevPublicHost === undefined) delete process.env.PUBLIC_HOST;
+      else process.env.PUBLIC_HOST = prevPublicHost;
+      if (prevPublicBaseUrl === undefined) delete process.env.PUBLIC_BASE_URL;
+      else process.env.PUBLIC_BASE_URL = prevPublicBaseUrl;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+    }
+  });
 });

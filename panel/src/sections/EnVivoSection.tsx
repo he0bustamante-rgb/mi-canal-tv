@@ -24,6 +24,53 @@ interface EnVivoSectionProps {
   onToggleReturnToAuto: (enabled: boolean) => Promise<void>;
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '0.0.0.0']);
+
+function extractHostnameFromRaw(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const withProto = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+      ? trimmed
+      : `http://${trimmed}`;
+    const host = new URL(withProto).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return host || null;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHost(host: string | null | undefined): boolean {
+  if (!host) return true;
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return !clean || LOOPBACK_HOSTS.has(clean);
+}
+
+function resolvePublicRtmpServerUrl(
+  rtmp: RtmpConfigResponse,
+  statusM3u8Url: string | null
+): string {
+  const port = rtmp.rtmpPort || 1935;
+  const app = (rtmp.rtmpApp || 'live').replace(/^\/+|\/+$/g, '') || 'live';
+
+  const candidates = [
+    extractHostnameFromRaw(rtmp.rtmpServerUrl),
+    extractHostnameFromRaw(engineApi.getBaseUrl()),
+    typeof window !== 'undefined' ? extractHostnameFromRaw(window.location.hostname) : null,
+    extractHostnameFromRaw(statusM3u8Url),
+  ];
+
+  for (const host of candidates) {
+    if (host && !isLoopbackHost(host)) {
+      const formattedHost = host.includes(':') ? `[${host}]` : host;
+      return `rtmp://${formattedHost}:${port}/${app}`;
+    }
+  }
+
+  return `rtmp://TU-DOMINIO-O-IP:${port}/${app}`;
+}
+
 export function EnVivoSection({
   status,
   rtmp,
@@ -47,6 +94,9 @@ export function EnVivoSection({
 
   const isArmed = status.engineRunning && status.modality === 'rtmp';
   const isConnected = status.rtmpConnected;
+  const publicRtmpServerUrl = rtmp
+    ? resolvePublicRtmpServerUrl(rtmp, status.m3u8Url)
+    : '';
 
   return (
     <div className="space-y-6">
@@ -141,11 +191,11 @@ export function EnVivoSection({
                 </span>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 min-w-0 truncate rounded-lg bg-[#0A0D12] border border-[#263042] px-3 py-2.5 text-xs text-white">
-                    {rtmp.rtmpServerUrl}
+                    {publicRtmpServerUrl}
                   </code>
                   <button
                     type="button"
-                    onClick={() => void copyValue('server', rtmp.rtmpServerUrl)}
+                    onClick={() => void copyValue('server', publicRtmpServerUrl)}
                     className="min-h-[42px] px-3 rounded-lg bg-[#1A2232] hover:bg-[#242F44] border border-[#2B374D] text-xs font-semibold text-white inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                   >
                     {copiedField === 'server' ? (

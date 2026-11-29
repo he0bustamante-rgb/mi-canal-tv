@@ -228,6 +228,102 @@ function resolvePublicBaseUrl(req: Request, tunnelUrl?: string | null): string {
   return `http://127.0.0.1:${process.env.PORT || 3000}`;
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '0.0.0.0']);
+
+function extractSafeHostname(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  let value = String(raw).trim();
+  if (!value) return null;
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) {
+    try {
+      value = new URL(value).hostname;
+    } catch {
+      return null;
+    }
+  } else {
+    value = value.split(',')[0].trim();
+    value = value.split(/[/?#]/)[0].trim();
+    if (value.startsWith('[')) {
+      const endIdx = value.indexOf(']');
+      if (endIdx === -1) return null;
+      value = value.slice(1, endIdx);
+    } else {
+      const colonIdx = value.indexOf(':');
+      if (colonIdx !== -1) {
+        value = value.slice(0, colonIdx);
+      }
+    }
+  }
+
+  value = value.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!value || value === 'my_app_url') return null;
+  if (!/^[a-z0-9.-]+$|^[0-9a-f:]+$/i.test(value)) return null;
+  return value;
+}
+
+function isLoopbackHost(host: string | null | undefined): boolean {
+  if (!host) return true;
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return !clean || LOOPBACK_HOSTS.has(clean);
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+function detectPublicInterfaceIpv4(): string | null {
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      if (!entries) continue;
+      for (const addr of entries) {
+        if (!addr.internal && addr.family === 'IPv4' && !isPrivateIpv4(addr.address)) {
+          return addr.address;
+        }
+      }
+    }
+  } catch {
+    // Ignore interface lookup failures
+  }
+  return null;
+}
+
+function resolveRtmpHost(req: Request, explicitOptionHost?: string): string {
+  const candidates: Array<string | undefined | null> = [
+    explicitOptionHost,
+    process.env.PUBLIC_HOST,
+    process.env.RTMP_HOST,
+    req.headers['x-forwarded-host'] as string | undefined,
+    req.get('host'),
+    process.env.PUBLIC_BASE_URL,
+    process.env.APP_URL,
+    detectPublicInterfaceIpv4(),
+  ];
+
+  for (const raw of candidates) {
+    const hostname = extractSafeHostname(raw);
+    if (hostname && !isLoopbackHost(hostname)) {
+      return hostname.includes(':') ? `[${hostname}]` : hostname;
+    }
+  }
+
+  return '';
+}
+
 function isPrivateDevPreviewUrl(urlStr: string): boolean {
   try {
     const host = new URL(urlStr).hostname.toLowerCase();
@@ -328,7 +424,7 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
   const clientMaxStorageBytes =
     clientMaxStorageMb > 0 ? Math.round(clientMaxStorageMb * 1024 * 1024) : 0;
 
-  const rtmpHost = (options.rtmpHost || process.env.RTMP_HOST || '127.0.0.1').trim();
+  const configuredRtmpHost = (options.rtmpHost || '').trim();
   const instanceId = sanitizeInstanceId(
     options.instanceId ||
       process.env.INSTANCE_ID ||
@@ -2458,16 +2554,19 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
   });
 
   // RTMP Configuration & Hot Key Rotation (Admin-only!)
-  app.get('/api/admin/rtmp', requireAdmin, (_req, res) => {
+  app.get('/api/admin/rtmp', requireAdmin, (req, res) => {
     const state = store.getState();
     const snap = engine.getRuntimeSnapshot();
-    const serverUrl = `rtmp://${rtmpHost}:${engine.rtmpPort}/${engine.rtmpApp}`;
+    const resolvedHost = resolveRtmpHost(req, configuredRtmpHost);
+    const serverUrl = resolvedHost
+      ? `rtmp://${resolvedHost}:${engine.rtmpPort}/${engine.rtmpApp}`
+      : '';
     const resp: RtmpConfigResponse = {
       rtmpPort: engine.rtmpPort,
       rtmpApp: engine.rtmpApp,
       rtmpServerUrl: serverUrl,
       streamKey: state.rtmpStreamKey,
-      fullPushUrl: `${serverUrl}/${state.rtmpStreamKey}`,
+      fullPushUrl: serverUrl ? `${serverUrl}/${state.rtmpStreamKey}` : '',
       armed: snap.engineRunning && snap.modality === 'rtmp',
       connected: snap.rtmpConnected,
       returnToAutoAfterLive: state.channel.returnToAutoAfterLive,
@@ -2475,15 +2574,18 @@ export function createEngineApp(options: CreateEngineAppOptions = {}) {
     res.json(resp);
   });
 
-  app.post('/api/admin/rtmp/rotate-key', requireAdmin, async (_req, res) => {
+  app.post('/api/admin/rtmp/rotate-key', requireAdmin, async (req, res) => {
     const newKey = await engine.rotateRtmpKeyHot();
-    const serverUrl = `rtmp://${rtmpHost}:${engine.rtmpPort}/${engine.rtmpApp}`;
+    const resolvedHost = resolveRtmpHost(req, configuredRtmpHost);
+    const serverUrl = resolvedHost
+      ? `rtmp://${resolvedHost}:${engine.rtmpPort}/${engine.rtmpApp}`
+      : '';
     res.json({
       ok: true,
       streamKey: newKey,
       rtmpApp: engine.rtmpApp,
       rtmpServerUrl: serverUrl,
-      fullPushUrl: `${serverUrl}/${newKey}`,
+      fullPushUrl: serverUrl ? `${serverUrl}/${newKey}` : '',
     });
   });
 
